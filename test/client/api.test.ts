@@ -264,12 +264,12 @@ describe('API Client', () => {
       mockFetch
         .mockResolvedValueOnce(jsonResponse({ subscriptions: ids.map((id) => ({ id })) }))
         .mockResolvedValueOnce(jsonResponse({ refreshed: 8, newArticles: 4, failures: [] }))
-        .mockResolvedValueOnce(jsonResponse({ refreshed: 8, newArticles: 3, failures: [] }))
+        .mockResolvedValueOnce(jsonResponse({ refreshed: 8, newArticles: 3, failures: [], warnings: [{ subscriptionId: 's8', message: 'Content budget reached' }] }))
         .mockResolvedValueOnce(jsonResponse({ refreshed: 4, newArticles: 2, failures: [] }));
 
       const result = await refreshFeeds();
 
-      expect(result).toEqual({ refreshed: 20, newArticles: 9, failures: [] });
+      expect(result).toEqual({ refreshed: 20, newArticles: 9, failures: [], warnings: [{ subscriptionId: 's8', message: 'Content budget reached' }] });
       // 1 GET subscriptions + 3 POST chunks (8 + 8 + 4)
       expect(mockFetch).toHaveBeenCalledTimes(4);
     });

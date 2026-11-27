@@ -7,7 +7,8 @@
  * Validates: Requirements 14.1, 14.2, 14.3, 14.4
  */
 
-import { Subscription } from '../types';
+import type { Subscription } from '../types';
+import { XMLValidator } from 'fast-xml-parser';
 import { decodeHtmlEntities } from '../utils/entities';
 
 // Keep the historical export surface of this module intact.
@@ -20,19 +21,21 @@ export interface ParsedArticle {
   author: string;
   publishedAt: string;    // ISO 8601
   summary: string;
-  htmlContent: string;    // Full content HTML
+  htmlContent: string;    // Feed HTML; may be only a summary
   sourceUrl: string;      // Link to original article
 }
 
 export interface FeedRefreshSuccess {
   subscriptionId: string;
   articles: ParsedArticle[];
+  warnings?: string[];
 }
 
 export interface FeedRefreshFailure {
   subscriptionId: string;
   subscriptionTitle: string;
   error: string;
+  reason?: FeedErrorKind;
 }
 
 export interface RefreshResult {
@@ -43,6 +46,7 @@ export interface RefreshResult {
 export interface ParsedFeedResult {
   feedTitle: string;
   articles: ParsedArticle[];
+  warnings?: string[];
 }
 
 // === Main Parser ===
@@ -51,35 +55,111 @@ export interface ParsedFeedResult {
  * Parse an RSS 2.0 or Atom 1.0 XML feed into structured article data.
  * Auto-detects the feed format based on root element.
  */
-export function parseFeed(xml: string): ParsedFeedResult {
-  if (!xml || xml.trim().length === 0) {
+export interface FeedParseOptions {
+  /** Strict mode is used by both network entry points. */
+  strict?: boolean;
+  excludedUrls?: ReadonlySet<string>;
+  maxArticles?: number;
+  contentBudgetBytes?: number;
+}
+
+export type FeedErrorKind = 'network_error' | 'http_error' | 'timeout' | 'parse_error' | 'resource_limit';
+export class FeedError extends Error {
+  constructor(readonly kind: FeedErrorKind, message: string) {
+    super(message);
+    this.name = 'FeedError';
+  }
+}
+
+export function parseFeed(xml: string, options: FeedParseOptions = {}): ParsedFeedResult {
+  if (options.strict) {
+    // CDATA is opaque XML text: its HTML need not be re-scanned by the XML
+    // validator. Keep surrounding structure and unclosed CDATA for validation.
+    const structure = xml.replace(/<!\[CDATA\[[\s\S]*?\]\]>|<!--[\s\S]*?-->/g, '');
+    if (/<!DOCTYPE\b/i.test(structure)) throw new FeedError('parse_error', 'Parse error: DTD is not supported');
+    const validation = XMLValidator.validate(structure);
+    if (validation !== true) throw new FeedError('parse_error', 'Parse error: malformed XML');
+  }
+  xml = normalizeAtomPrefixes(xml);
+  // Only accept a feed as the document root, not a <feed> hidden in an HTML page.
+  const root = xml.replace(/^\uFEFF/, '').replace(/<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->/g, '').trimStart();
+  let result: ParsedFeedResult;
+  if (/^<rss[\s>]/i.test(root)) {
+    if (options.strict && !/<channel(?:\s|>)/i.test(root)) {
+      throw new FeedError('parse_error', 'Parse error: RSS channel is missing');
+    }
+    result = parseRSS(xml, options);
+  } else if (/^<feed[\s>]/i.test(root)) {
+    result = parseAtom(xml, options);
+  } else {
+    if (options.strict) throw new FeedError('parse_error', 'Parse error: response is not an RSS or Atom feed');
     return { feedTitle: '', articles: [] };
   }
+  return result;
+}
 
-  // Detect feed format
-  if (isRSS(xml)) {
-    return parseRSS(xml);
-  } else if (isAtom(xml)) {
-    return parseAtom(xml);
+/** Normalize declared Atom prefixes, without rewriting CDATA or comments. */
+function normalizeAtomPrefixes(xml: string): string {
+  const markup = xml.replace(/<!\[CDATA\[[\s\S]*?\]\]>|<!--[\s\S]*?-->/g, '');
+  const prefixes = [...markup.matchAll(/xmlns:([\w.-]+)\s*=\s*["']http:\/\/www\.w3\.org\/2005\/Atom["']/g)]
+    .map((m) => escapeRegex(m[1]));
+  if (!prefixes.length) return xml;
+  const tags = new RegExp(`<!\\[CDATA\\[[\\s\\S]*?\\]\\]>|<!--[\\s\\S]*?-->|(</?)(?:${prefixes.join('|')}):([\\w.-]+)(?=[\\s/>])`, 'g');
+  return xml.replace(tags, (whole, open, name) => open ? open + name : whole);
+}
+
+/** Select recent, valid, unseen entries before decoding their potentially large bodies.
+ * The 256 KiB target never cuts an article. A single complete entry may use up to
+ * 1 MiB. Existing URLs are skipped before this budget so later refreshes progress.
+ */
+function parseEntries(entries: string[], atom: boolean, options: FeedParseOptions): Pick<ParsedFeedResult, 'articles' | 'warnings'> {
+  const parse = atom ? parseAtomEntry : parseRSSItem;
+  if (!options.strict) return { articles: entries.map(parse) };
+  const warnings: string[] = [];
+  let invalidEntries = 0;
+  const candidates = entries.map((xml) => {
+    const url = atom ? extractAtomLink(xml) : extractTextContent(xml, 'link');
+    const date = atom
+      ? extractTextContent(xml, 'published') || extractTextContent(xml, 'updated')
+      : extractTextContent(xml, 'pubDate') || extractNamespacedTextContent(xml, 'dc:date');
+    return { xml, url, date: Date.parse(date) || 0 };
+  }).filter(({ url, xml }) => {
+    let valid = false;
+    try { valid = /^https?:$/.test(new URL(url).protocol) && !!extractTextContent(xml, 'title').trim(); }
+    catch { /* not an importable article link */ }
+    if (!valid) invalidEntries++;
+    return valid && !options.excludedUrls?.has(url);
+  }).sort((a, b) => b.date - a.date);
+  if (invalidEntries) warnings.push('Some entries lack valid HTTP(S) article links or titles and were skipped.');
+  const articles: ParsedArticle[] = [];
+  const seen = new Set<string>();
+  const budget = options.contentBudgetBytes ?? PARSE_TARGET_BYTES;
+  let used = 0;
+  for (const candidate of candidates) {
+    if (seen.has(candidate.url)) continue;
+    seen.add(candidate.url);
+    if (articles.length >= (options.maxArticles ?? MAX_ARTICLES_PER_REFRESH)) {
+      warnings.push('Article limit reached; remaining unseen entries will be considered on the next refresh.');
+      break;
+    }
+    const size = new TextEncoder().encode(candidate.xml).byteLength;
+    if (size > MAX_ENTRY_SIZE_BYTES) {
+      warnings.push('An entry exceeds the 1 MiB safety limit and was skipped.');
+      continue;
+    }
+    if (used + size > budget && articles.length) {
+      warnings.push('Content budget reached at a complete article boundary; refresh again to continue.');
+      break;
+    }
+    articles.push(parse(candidate.xml));
+    used += size;
   }
-
-  // Unknown format — return empty
-  return { feedTitle: '', articles: [] };
-}
-
-// === Format Detection ===
-
-function isRSS(xml: string): boolean {
-  return /<rss[\s>]/i.test(xml);
-}
-
-function isAtom(xml: string): boolean {
-  return /<feed[\s>]/i.test(xml) && !/<rss[\s>]/i.test(xml);
+  return { articles, warnings };
 }
 
 // === RSS 2.0 Parser ===
 
-function parseRSS(xml: string): ParsedFeedResult {
+function parseRSS(xml: string, options: FeedParseOptions): ParsedFeedResult {
   // Extract channel content
   const channelContent = extractTagContent(xml, 'channel');
   if (!channelContent) {
@@ -91,14 +171,12 @@ function parseRSS(xml: string): ParsedFeedResult {
 
   // Extract items
   const items = extractAllTags(channelContent, 'item');
-  const articles: ParsedArticle[] = items.map(parseRSSItem);
-
-  return { feedTitle, articles };
+  return { feedTitle, ...parseEntries(items, false, options) };
 }
 
 function parseRSSItem(itemXml: string): ParsedArticle {
-  const title = decodeHtmlEntities(extractTextContent(itemXml, 'title'));
-  const link = decodeHtmlEntities(extractTextContent(itemXml, 'link'));
+  const title = extractTextContent(itemXml, 'title');
+  const link = extractTextContent(itemXml, 'link');
 
   // Author: prefer dc:creator, fallback to author
   const author = normalizeAuthor(
@@ -106,17 +184,16 @@ function parseRSSItem(itemXml: string): ParsedArticle {
     || extractTextContent(itemXml, 'author')
   );
 
-  // Date: pubDate in RFC 2822 format → convert to ISO 8601
-  const pubDate = decodeHtmlEntities(extractTextContent(itemXml, 'pubDate'));
+  // Prefer pubDate, then dc:date; normalize RFC 2822 / ISO dates without losing the offset.
+  const pubDate = decodeHtmlEntities(extractTextContent(itemXml, 'pubDate')
+    || extractNamespacedTextContent(itemXml, 'dc:date'));
   const publishedAt = pubDate ? rfc2822ToISO8601(pubDate) : '';
 
   // Summary: description
-  const summary = decodeHtmlEntities(extractTextContent(itemXml, 'description'));
+  const summary = extractHtmlContent(itemXml, 'description');
 
   // Full content: content:encoded
-  const htmlContent = decodeHtmlEntities(
-    extractNamespacedTextContent(itemXml, 'content:encoded') || summary
-  );
+  const htmlContent = extractHtmlContent(itemXml, 'content:encoded') || summary;
 
   return {
     title,
@@ -130,22 +207,20 @@ function parseRSSItem(itemXml: string): ParsedArticle {
 
 // === Atom 1.0 Parser ===
 
-function parseAtom(xml: string): ParsedFeedResult {
+function parseAtom(xml: string, options: FeedParseOptions): ParsedFeedResult {
   // Extract feed-level content (everything before the first <entry>)
   const feedTitle = extractTextContent(xml, 'title');
 
   // Extract entries
   const entries = extractAllTags(xml, 'entry');
-  const articles: ParsedArticle[] = entries.map(parseAtomEntry);
-
-  return { feedTitle, articles };
+  return { feedTitle, ...parseEntries(entries, true, options) };
 }
 
 function parseAtomEntry(entryXml: string): ParsedArticle {
-  const title = decodeHtmlEntities(extractTextContent(entryXml, 'title'));
+  const title = extractTextContent(entryXml, 'title');
 
   // Link: <link href="..."/> or <link href="..." rel="alternate"/>
-  const sourceUrl = decodeHtmlEntities(extractAtomLink(entryXml));
+  const sourceUrl = extractAtomLink(entryXml);
 
   // Author: <author> may be a plain string (RSS) or an Atom person construct
   // holding <name>/<email>/<uri> children — normalize to a flat display name.
@@ -157,10 +232,10 @@ function parseAtomEntry(entryXml: string): ParsedArticle {
   const publishedAt = decodeHtmlEntities(published || updated || '');
 
   // Summary
-  const summary = decodeHtmlEntities(extractTextContent(entryXml, 'summary'));
+  const summary = extractHtmlContent(entryXml, 'summary');
 
   // Content
-  const htmlContent = decodeHtmlEntities(extractTextContent(entryXml, 'content') || summary);
+  const htmlContent = extractHtmlContent(entryXml, 'content') || summary;
 
   return {
     title,
@@ -204,15 +279,18 @@ function extractAtomLink(xml: string): string {
 
 // === XML Utility Functions ===
 
+/** XML unescaping is applied once, and never inside CDATA. HTML entities must
+ * remain encoded until the browser/HTML sanitizer parses the resulting HTML. */
+function extractHtmlContent(xml: string, tagName: string): string {
+  const raw = extractTagContent(xml, tagName)?.trim() ?? '';
+  return raw.startsWith('<![CDATA[') ? stripCDATA(raw) : decodeXMLEntities(raw);
+}
+
 /**
  * Extract the text content of the first occurrence of a tag.
  * Handles CDATA sections and nested content.
  */
 function extractTextContent(xml: string, tagName: string): string {
-  // Handle self-closing tags (no content)
-  const selfClosingRegex = new RegExp(`<${escapeRegex(tagName)}\\b[^>]*/>`, 'i');
-  const selfClosingMatch = selfClosingRegex.exec(xml);
-
   // Try to find opening and closing tags
   const content = extractTagContent(xml, tagName);
   if (content === null) {
@@ -230,20 +308,7 @@ function extractTextContent(xml: string, tagName: string): string {
  * Returns null if tag not found.
  */
 function extractTagContent(xml: string, tagName: string): string | null {
-  const escapedTag = escapeRegex(tagName);
-  const openRegex = new RegExp(`<${escapedTag}(?:\\b[^>]*)?>`, 'i');
-  const closeRegex = new RegExp(`</${escapedTag}>`, 'i');
-
-  const openMatch = openRegex.exec(xml);
-  if (!openMatch) return null;
-
-  const startIdx = openMatch.index + openMatch[0].length;
-
-  // Find the matching close tag (handling nesting for non-namespaced tags)
-  const closeMatch = closeRegex.exec(xml.substring(startIdx));
-  if (!closeMatch) return null;
-
-  return xml.substring(startIdx, startIdx + closeMatch.index);
+  return tagContents(xml, tagName).next().value ?? null;
 }
 
 /**
@@ -268,32 +333,24 @@ function extractNamespacedTextContent(xml: string, tagName: string): string {
  * Extract all occurrences of a specific tag and return their full inner content.
  */
 function extractAllTags(xml: string, tagName: string): string[] {
-  const results: string[] = [];
-  const escapedTag = escapeRegex(tagName);
-  const openTag = `<${tagName}`;
-  const closeTag = `</${tagName}>`;
+  return Array.from(tagContents(xml, tagName));
+}
 
-  let searchFrom = 0;
-
-  while (searchFrom < xml.length) {
-    const openIdx = xml.toLowerCase().indexOf(openTag.toLowerCase(), searchFrom);
-    if (openIdx === -1) break;
-
-    // Find the end of the opening tag
-    const openTagEnd = xml.indexOf('>', openIdx);
-    if (openTagEnd === -1) break;
-
-    // Find the matching close tag
-    const closeIdx = xml.toLowerCase().indexOf(closeTag.toLowerCase(), openTagEnd);
-    if (closeIdx === -1) break;
-
-    const innerContent = xml.substring(openTagEnd + 1, closeIdx);
-    results.push(innerContent);
-
-    searchFrom = closeIdx + closeTag.length;
+function* tagContents(xml: string, tagName: string): Generator<string> {
+  const tag = escapeRegex(tagName);
+  const tokens = new RegExp(`<!\\[CDATA\\[[\\s\\S]*?\\]\\]>|<!--[\\s\\S]*?-->|<(/?)${tag}(?=[\\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>`, 'gi');
+  let depth = 0;
+  let start = 0;
+  for (const match of xml.matchAll(tokens)) {
+    if (match[0].startsWith('<!')) continue;
+    if (match[1]) {
+      if (depth && --depth === 0) yield xml.slice(start, match.index);
+    } else if (!match[0].endsWith('/>')) {
+      if (depth++ === 0) start = match.index + match[0].length;
+    } else if (depth === 0) {
+      yield '';
+    }
   }
-
-  return results;
 }
 
 /**
@@ -409,14 +466,11 @@ const FEED_FETCH_TIMEOUT_MS = 15_000;
  *  budget (Cloudflare error 1102), so they are rejected as a typed failure. */
 const MAX_FEED_SIZE_BYTES = 5 * 1024 * 1024;
 
-/** Only keep articles published today (last 24h) on refresh. Historic
- *  back-catalog items are ignored to bound per-refresh work. */
-const REFRESH_WINDOW_MS = 24 * 60 * 60 * 1000;
-
-/** Parse at most the first 256KB of a feed body. Feeds list newest items
- *  first, so today's articles live at the top — parsing the full body of
- *  large feeds blows the free-tier CPU budget. */
-const PARSE_CAP_BYTES = 256 * 1024;
+/** Work per subscription is bounded by unseen article count and complete-entry size. */
+export const MAX_ARTICLES_PER_REFRESH = 10;
+const PARSE_TARGET_BYTES = 256 * 1024;
+const MAX_ENTRY_SIZE_BYTES = 1024 * 1024;
+export const FEED_ACCEPT = 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*';
 
 /**
  * User agents tried in order when fetching a feed.
@@ -440,23 +494,6 @@ export const FETCH_USER_AGENTS: readonly string[] = [
 /** Status codes that indicate UA-based blocking, i.e. a retry may succeed. */
 const UA_RETRY_STATUSES = new Set([401, 403, 406, 429]);
 
-/**
- * Returns true if the article belongs to the refresh window. Articles without
- * a parseable date are kept — they may still be current.
- */
-export function isWithinRefreshWindow(publishedAt: string | null | undefined, nowMs: number = Date.now()): boolean {
-  if (!publishedAt) return true;
-  const ts = Date.parse(publishedAt);
-  if (Number.isNaN(ts)) return true;
-  return nowMs - ts <= REFRESH_WINDOW_MS;
-}
-
-/**
- * Issue one fetch + parse attempt with a specific User-Agent.
- * Throws UnauthorizedAttempt when the status is a UA-block signal, so the
- * caller can retry with the next profile; any other failure (timeout, size cap,
- * empty body) is terminal and propagates as-is.
- */
 class RetryWithNextAgent extends Error {
   constructor(readonly status: number) {
     super(`HTTP ${status}`);
@@ -467,8 +504,9 @@ class RetryWithNextAgent extends Error {
 async function fetchFeedWithAgent(
   url: string,
   userAgent: string,
-  timeoutMs: number
-): Promise<ParsedArticle[]> {
+  timeoutMs: number,
+  options: FeedParseOptions
+): Promise<ParsedFeedResult> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -477,27 +515,29 @@ async function fetchFeedWithAgent(
       signal: controller.signal,
       headers: {
         'User-Agent': userAgent,
-        Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*',
+        Accept: FEED_ACCEPT,
       },
     });
     if (!response.ok) {
+      await response.body?.cancel();
       // A UA-block signal is worth retrying with another profile; anything
       // else (404, 500, …) is a real server-side problem.
       if (UA_RETRY_STATUSES.has(response.status)) {
         throw new RetryWithNextAgent(response.status);
       }
-      throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+      throw new FeedError('http_error', `HTTP ${response.status}: ${response.statusText}`);
     }
 
     const declaredLength = Number(response.headers.get('content-length') ?? '0');
     if (declaredLength > MAX_FEED_SIZE_BYTES) {
-      throw new Error(`Feed too large: ${declaredLength} bytes (limit ${MAX_FEED_SIZE_BYTES})`);
+      await response.body?.cancel();
+      throw new FeedError('resource_limit', `Feed too large: ${declaredLength} bytes (limit ${MAX_FEED_SIZE_BYTES})`);
     }
 
     // Stream-read with a hard cap so oversized bodies can't exhaust the Worker
     const reader = response.body?.getReader();
     if (!reader) {
-      throw new Error('Empty response body');
+      throw new FeedError('parse_error', 'Parse error: empty response body');
     }
     const chunks: Uint8Array[] = [];
     let total = 0;
@@ -507,7 +547,7 @@ async function fetchFeedWithAgent(
       total += value.byteLength;
       if (total > MAX_FEED_SIZE_BYTES) {
         controller.abort();
-        throw new Error(`Feed too large: exceeds ${MAX_FEED_SIZE_BYTES} bytes`);
+        throw new FeedError('resource_limit', `Feed too large: exceeds ${MAX_FEED_SIZE_BYTES} bytes`);
       }
       chunks.push(value);
     }
@@ -517,19 +557,19 @@ async function fetchFeedWithAgent(
       merged.set(chunk, offset);
       offset += chunk.byteLength;
     }
-    let xml = new TextDecoder().decode(merged);
-    if (total > PARSE_CAP_BYTES) {
-      // Truncated mid-document — close the root elements so the parser stops cleanly
-      xml = xml.slice(0, PARSE_CAP_BYTES) + '\n</channel></rss>';
+    const xml = new TextDecoder().decode(merged);
+    try {
+      return parseFeed(xml, { ...options, strict: true });
+    } catch (error) {
+      if (error instanceof FeedError) throw error;
+      throw new FeedError('parse_error', 'Parse error: unsupported or invalid feed content');
     }
-
-    const result = parseFeed(xml);
-    return result.articles;
   } catch (error: unknown) {
     if (error instanceof Error && error.name === 'AbortError') {
-      throw new Error(`Timeout after ${timeoutMs}ms`);
+      throw new FeedError('timeout', `Timeout after ${timeoutMs}ms`);
     }
-    throw error;
+    if (error instanceof FeedError || error instanceof RetryWithNextAgent) throw error;
+    throw new FeedError('network_error', error instanceof Error ? error.message : 'Network error');
   } finally {
     clearTimeout(timeoutId);
   }
@@ -540,12 +580,12 @@ async function fetchFeedWithAgent(
  * Walks FETCH_USER_AGENTS in order, retrying only on UA-block statuses, and
  * returns the parsed articles or throws on failure.
  */
-export async function fetchSingleFeed(url: string, timeoutMs: number = FEED_FETCH_TIMEOUT_MS): Promise<ParsedArticle[]> {
+export async function fetchParsedFeed(url: string, timeoutMs: number = FEED_FETCH_TIMEOUT_MS, options: FeedParseOptions = {}): Promise<ParsedFeedResult> {
   let lastBlocked: number | null = null;
 
   for (const userAgent of FETCH_USER_AGENTS) {
     try {
-      return await fetchFeedWithAgent(url, userAgent, timeoutMs);
+      return await fetchFeedWithAgent(url, userAgent, timeoutMs, options);
     } catch (error: unknown) {
       if (error instanceof RetryWithNextAgent) {
         lastBlocked = error.status;
@@ -556,7 +596,12 @@ export async function fetchSingleFeed(url: string, timeoutMs: number = FEED_FETC
   }
 
   // Every profile was rejected — report the block rather than a bare "HTTP 403".
-  throw new Error(`HTTP ${lastBlocked}: blocked for all ${FETCH_USER_AGENTS.length} user agents`);
+  throw new FeedError('http_error', `HTTP ${lastBlocked}: blocked for all ${FETCH_USER_AGENTS.length} user agents`);
+}
+
+/** Compatibility wrapper for article-only consumers. */
+export async function fetchSingleFeed(url: string, timeoutMs: number = FEED_FETCH_TIMEOUT_MS): Promise<ParsedArticle[]> {
+  return (await fetchParsedFeed(url, timeoutMs)).articles;
 }
 
 /**
@@ -568,25 +613,23 @@ export async function fetchSingleFeed(url: string, timeoutMs: number = FEED_FETC
  */
 export async function refreshAllFeeds(
   subscriptions: Subscription[],
-  timeoutMs: number = FEED_FETCH_TIMEOUT_MS
+  timeoutMs: number = FEED_FETCH_TIMEOUT_MS,
+  excludedUrls: ReadonlySet<string> = new Set()
 ): Promise<RefreshResult> {
   const results = await Promise.allSettled(
     subscriptions.map(async (sub) => {
-      const articles = await fetchSingleFeed(sub.url, timeoutMs);
-      return { subscriptionId: sub.id, articles };
+      const parsed = await fetchParsedFeed(sub.url, timeoutMs, { excludedUrls });
+      return { subscriptionId: sub.id, articles: parsed.articles, warnings: parsed.warnings };
     })
   );
 
   const successes: FeedRefreshSuccess[] = [];
   const failures: FeedRefreshFailure[] = [];
 
-  const nowMs = Date.now();
   results.forEach((result, index) => {
     const sub = subscriptions[index];
     if (result.status === 'fulfilled') {
-      // Drop articles older than the refresh window
-      const recent = result.value.articles.filter((a) => isWithinRefreshWindow(a.publishedAt, nowMs));
-      successes.push({ subscriptionId: result.value.subscriptionId, articles: recent });
+      successes.push(result.value);
     } else {
       const errorMessage = result.reason instanceof Error
         ? result.reason.message
@@ -595,6 +638,7 @@ export async function refreshAllFeeds(
         subscriptionId: sub.id,
         subscriptionTitle: sub.title,
         error: errorMessage,
+        reason: result.reason instanceof FeedError ? result.reason.kind : 'network_error',
       });
     }
   });

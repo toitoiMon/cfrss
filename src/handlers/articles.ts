@@ -1,3 +1,4 @@
+import { sanitizeArticleHtml, safeHttpUrl } from '../services/article-html';
 import type { Context } from 'hono';
 import type { Env } from '../types';
 import { getArticleContent, loadGitHubConfig } from '../services/content-store';
@@ -51,7 +52,11 @@ export async function handleListArticles(c: Context<{ Bindings: Env }>) {
 
   const result = await db.prepare(sql).bind(...params).all();
 
-  const articles = (result.results ?? []).map(mapArticleRow);
+  const articles = await Promise.all((result.results ?? []).map(async (row) => {
+    const article = mapArticleRow(row);
+    article.summary = await sanitizeArticleHtml(article.summary, safeHttpUrl(article.sourceUrl) ?? undefined);
+    return article;
+  }));
 
   // Check if we're approaching CPU limits after DB query
   let truncated = false;
@@ -98,6 +103,10 @@ export async function handleGetArticle(c: Context<{ Bindings: Env }>) {
     // Storage unavailable — return metadata without content
   }
 
+  // Also protect legacy archive files and summary fallback without modifying them.
+  article.sourceUrl = safeHttpUrl(String(article.sourceUrl ?? '')) ?? '';
+  article.summary = await sanitizeArticleHtml(String(article.summary ?? ''), String(article.sourceUrl) || undefined);
+  if (article.htmlContent) article.htmlContent = await sanitizeArticleHtml(String(article.htmlContent), String(article.sourceUrl) || undefined);
   return c.json({ article });
 }
 
@@ -186,6 +195,7 @@ export async function handleRefreshFeeds(c: Context<{ Bindings: Env }>) {
     refreshed: outcome.refreshed,
     newArticles: outcome.newArticles,
     failures: outcome.failures,
+    warnings: outcome.warnings,
   });
 }
 

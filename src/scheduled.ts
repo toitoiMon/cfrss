@@ -53,6 +53,9 @@ export async function handleScheduled(
 
   const outcome = await refreshSubscriptionsAndStore(env, subscriptions);
 
+  for (const warning of outcome.warnings) {
+    console.warn(`[CFRSS] cron refresh ${warning.subscriptionId}: ${warning.message}`);
+  }
   console.log(
     `[CFRSS] cron refresh (${controller.cron}, batch=${subscriptions.length}): ` +
       `refreshed=${outcome.refreshed} newArticles=${outcome.newArticles} failures=${outcome.failures.length}`

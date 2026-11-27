@@ -5,7 +5,7 @@
  * Supports infinite scroll, unread-only toggle and per-feed filtering.
  */
 
-import { getArticles, refreshFeeds } from '../services/api.js';
+import { getArticles, refreshFeeds, refreshFeedback } from '../services/api.js';
 import { t, onLanguageChange } from '../services/i18n.js';
 import type { Article } from '../../types/index.js';
 
@@ -51,6 +51,8 @@ function relativeTime(iso: string): string {
 
 export class ArticlePane {
   private element: HTMLElement;
+  private refreshMessage = '';
+  private refreshStatusEl: HTMLElement | null = null;
   private articles: PaneArticle[] = [];
   private loading = false;
   private hasMore = true;
@@ -176,9 +178,9 @@ export class ArticlePane {
     this.refreshing = true;
     this.setHeaderRefreshing(true);
     try {
-      await refreshFeeds();
-    } catch {
-      // refresh errors surfaced via list reload failure
+      this.refreshMessage = refreshFeedback(await refreshFeeds());
+    } catch (error) {
+      this.refreshMessage = error instanceof Error ? error.message : t('refresh_failed');
     }
     this.refreshing = false;
     this.setHeaderRefreshing(false);
@@ -262,6 +264,12 @@ export class ArticlePane {
     header.appendChild(this.headerTitleEl);
     header.appendChild(actions);
     this.element.appendChild(header);
+
+    this.refreshStatusEl = document.createElement('p');
+    this.refreshStatusEl.setAttribute('role', 'status');
+    this.refreshStatusEl.textContent = this.refreshMessage;
+    this.refreshStatusEl.hidden = !this.refreshMessage;
+    this.element.appendChild(this.refreshStatusEl);
 
     // Scrollable card list
     this.scrollEl = document.createElement('div');

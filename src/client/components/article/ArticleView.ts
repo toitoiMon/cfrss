@@ -161,7 +161,7 @@ export class ArticleView {
       <h1 class="article-view-title">${this.escapeHtml(this.article.title)}</h1>
       <div class="article-view-meta">
         ${author ? `<span class="article-view-author">${this.escapeHtml(author)}</span>` : ''}
-        <time class="article-view-date" datetime="${this.article.publishedAt}">
+        <time class="article-view-date" datetime="${this.escapeHtml(this.article.publishedAt)}">
           ${this.formatDate(this.article.publishedAt)}
         </time>
       </div>

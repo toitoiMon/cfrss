@@ -78,7 +78,7 @@ describe('refreshAllFeeds - Parallel feed refresh with fault tolerance', () => {
     expect(result.successes[0].articles[0].title).toBe('Article 1');
   });
 
-  it('should drop articles older than the 7-day refresh window', async () => {
+  it('should keep historical articles instead of applying a time window', async () => {
     const xml = makeRSSXml('Test Feed', [
       { title: 'Old Article', link: 'https://example.com/old', pubDate: 'Mon, 15 Jan 2024 08:30:00 GMT' },
       { title: 'Fresh Article', link: 'https://example.com/fresh' },
@@ -91,8 +91,8 @@ describe('refreshAllFeeds - Parallel feed refresh with fault tolerance', () => {
     const result = await refreshAllFeeds([{ id: 'sub-1', url: 'https://example.com/feed', title: 'Feed', categoryId: 'default', createdAt: '', lastFetchedAt: null }]);
 
     expect(result.failures).toHaveLength(0);
-    expect(result.successes[0].articles).toHaveLength(1);
-    expect(result.successes[0].articles[0].title).toBe('Fresh Article');
+    expect(result.successes[0].articles).toHaveLength(2);
+    expect(result.successes[0].articles.map((a) => a.title)).toContain('Old Article');
   });
 
   it('should fetch multiple feeds concurrently and return all results', async () => {

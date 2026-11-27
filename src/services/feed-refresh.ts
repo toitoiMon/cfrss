@@ -1,3 +1,4 @@
+import { sanitizeArticleHtml } from './article-html';
 /**
  * Feed refresh orchestration service.
  *
@@ -18,6 +19,7 @@ export interface RefreshOutcome {
   refreshed: number;
   newArticles: number;
   failures: FeedRefreshFailure[];
+  warnings: Array<{ subscriptionId: string; message: string }>;
 }
 
 // Failures count toward the abnormal threshold; successes reset the counter.
@@ -42,6 +44,10 @@ export interface RefreshOutcome {
 // this threshold, consider re-enabling previously disabled feeds in the same
 // breath, or the change silently applies to no one.
 const MAX_CONSECUTIVE_FAILURES = 24;
+// A first import can archive ten articles per feed. Bound the whole invocation
+// too: eight feeds must not suddenly cause 160 GitHub GET/PUT requests.
+const MAX_FEEDS_PER_INVOCATION = 10;
+const MAX_NEW_ARTICLES_PER_INVOCATION = 10;
 
 /**
  * A subscription is only eligible for auto-disable once it has been observed
@@ -86,9 +92,33 @@ export async function refreshSubscriptionsAndStore(
   subscriptions: Subscription[]
 ): Promise<RefreshOutcome> {
   const db = env.DB;
+  const warnings: RefreshOutcome['warnings'] = [];
+  // Deferred feeds retain their old timestamp, so the next invocation prioritizes
+  // them instead of letting a busy first feed monopolize every batch.
+  subscriptions = [...subscriptions].sort((a, b) =>
+    (Date.parse(a.lastFetchedAt ?? '') || 0) - (Date.parse(b.lastFetchedAt ?? '') || 0));
+  for (const sub of subscriptions.slice(MAX_FEEDS_PER_INVOCATION)) {
+    warnings.push({ subscriptionId: sub.id, message: 'Feed batch limit reached; refresh again to continue.' });
+  }
+  subscriptions = subscriptions.slice(0, MAX_FEEDS_PER_INVOCATION);
+
+  // Get existing source_urls to deduplicate — scoped to the subscriptions being
+  // refreshed. Loading the whole articles table here pushes CPU over the free
+  // tier limit once the table grows (Cloudflare error 1102).
+  const existingUrls = new Set<string>();
+  if (subscriptions.length > 0) {
+    const placeholders = subscriptions.map(() => '?').join(', ');
+    const existingUrlsResult = await db
+      .prepare(`SELECT source_url FROM articles WHERE subscription_id IN (${placeholders})`)
+      .bind(...subscriptions.map((s) => s.id))
+      .all();
+    for (const r of existingUrlsResult.results ?? []) {
+      existingUrls.add((r as Record<string, unknown>).source_url as string);
+    }
+  }
 
   // Refresh all feeds in parallel
-  const refreshResult = await refreshAllFeeds(subscriptions);
+  const refreshResult = await refreshAllFeeds(subscriptions, undefined, existingUrls);
 
   // Update health counters: failures count toward the abnormal threshold,
   // successes reset the counter. Transient upstream errors (5xx, upstream
@@ -121,39 +151,34 @@ export async function refreshSubscriptionsAndStore(
       .run();
   }
 
-  // Get existing source_urls to deduplicate — scoped to the subscriptions being
-  // refreshed. Loading the whole articles table here pushes CPU over the free
-  // tier limit once the table grows (Cloudflare error 1102).
-  const existingUrls = new Set<string>();
-  if (subscriptions.length > 0) {
-    const placeholders = subscriptions.map(() => '?').join(', ');
-    const existingUrlsResult = await db
-      .prepare(`SELECT source_url FROM articles WHERE subscription_id IN (${placeholders})`)
-      .bind(...subscriptions.map((s) => s.id))
-      .all();
-    for (const r of existingUrlsResult.results ?? []) {
-      existingUrls.add((r as Record<string, unknown>).source_url as string);
-    }
-  }
-
   // Insert new articles, storing full content in GitHub storage
   let newArticleCount = 0;
   const ghConfig = await loadGitHubConfig(db, env.ENCRYPTION_KEY);
   const urlBySubscriptionId = new Map(subscriptions.map((s) => [s.id, s.url]));
 
   for (const success of refreshResult.successes) {
+    let deferred = false;
     for (const article of success.articles) {
       // Skip articles whose source_url already exists (dedup)
       if (existingUrls.has(article.sourceUrl)) {
         continue;
       }
 
+      if (newArticleCount >= MAX_NEW_ARTICLES_PER_INVOCATION) {
+        warnings.push({ subscriptionId: success.subscriptionId, message: 'Import batch limit reached; refresh again to continue.' });
+        deferred = true;
+        break;
+      }
+
+      // Sanitize before either persistence target receives feed-supplied HTML.
+      article.summary = await sanitizeArticleHtml(article.summary, article.sourceUrl);
+      article.htmlContent = await sanitizeArticleHtml(article.htmlContent, article.sourceUrl);
       const articleId = crypto.randomUUID();
       const publishedAt = article.publishedAt || new Date().toISOString();
 
       // Persist the full content to GitHub storage (best effort —
-      // the article is still indexed without it, but the detail
-      // view will have no body until a successful re-fetch).
+      // the article is still indexed without it. Normal URL dedup does not
+      // retry an upload for an existing row; archive repair is a separate task).
       let contentPath = `articles/${articleId}`;
       if (ghConfig) {
         try {
@@ -196,6 +221,8 @@ export async function refreshSubscriptionsAndStore(
       newArticleCount++;
     }
 
+    // Do not mark deferred imports as caught up.
+    if (deferred) continue;
     // Update last_fetched_at for the subscription
     await db
       .prepare("UPDATE subscriptions SET last_fetched_at = datetime('now') WHERE id = ?")
@@ -207,5 +234,6 @@ export async function refreshSubscriptionsAndStore(
     refreshed: refreshResult.successes.length,
     newArticles: newArticleCount,
     failures: refreshResult.failures,
+    warnings: [...warnings, ...refreshResult.successes.flatMap((s) => (s.warnings ?? []).map((message) => ({ subscriptionId: s.subscriptionId, message })))],
   };
 }

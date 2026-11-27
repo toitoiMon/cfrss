@@ -41,7 +41,8 @@ export interface ArticleListOptions {
 export interface RefreshResult {
   refreshed: number;
   newArticles: number;
-  failures: Array<{ subscriptionId: string; url: string; error: string }>;
+  failures: Array<{ subscriptionId: string; url?: string; subscriptionTitle?: string; error: string; reason?: string }>;
+  warnings?: Array<{ subscriptionId: string; message: string }>;
 }
 
 // === Bookmarks ===
@@ -531,7 +532,7 @@ export async function refreshFeeds(onProgress?: (done: number, total: number) =>
     return apiRequest<RefreshResult>('POST', '/api/articles/refresh');
   }
 
-  const merged: RefreshResult = { refreshed: 0, newArticles: 0, failures: [] };
+  const merged: RefreshResult = { refreshed: 0, newArticles: 0, failures: [], warnings: [] };
   let done = 0;
   for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
     const chunk = ids.slice(i, i + CHUNK_SIZE);
@@ -539,10 +540,22 @@ export async function refreshFeeds(onProgress?: (done: number, total: number) =>
     merged.refreshed += result.refreshed;
     merged.newArticles += result.newArticles;
     merged.failures.push(...result.failures);
+    merged.warnings!.push(...(result.warnings ?? []));
     done += chunk.length;
     onProgress?.(done, ids.length);
   }
   return merged;
+}
+
+/** A small status message prevents HTTP/parse failures and limits being hidden by reload. */
+export function refreshFeedback(result: RefreshResult): string {
+  const parts: string[] = [];
+  if (result.failures.length) {
+    parts.push(t('refresh_failed') + ': ' + result.failures.map((f) =>
+      `${f.subscriptionTitle || f.subscriptionId} (${f.reason || 'error'}: ${f.error})`).join('; '));
+  }
+  if (result.warnings?.length) parts.push(t('refresh_limited'));
+  return parts.join(' ');
 }
 
 // === OPML API ===

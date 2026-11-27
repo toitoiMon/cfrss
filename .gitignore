@@ -47,3 +47,7 @@ tasks/
 # The wiki clone is a separate git repository; keep it out of the main
 # tree so `git add -A` cannot pick it up as a nested gitlink.
 cfrss.wiki/
+
+# Local-only review reports
+/CFRSS-Audit.md
+/CFRSS-Phase1.md

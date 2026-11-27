@@ -1,3 +1,5 @@
+import { fetchParsedFeed, FeedError } from '../services/content-fetcher';
+
 /**
  * URL validation utilities for RSS feed subscriptions.
  * Provides synchronous format validation and async feed probe with timeout.
@@ -11,12 +13,12 @@ export type ValidationResult =
 
 export type ProbeResult =
   | { valid: true; title: string }
-  | { valid: false; reason: 'timeout' | 'invalid_feed' | 'network_error'; message: string };
+  | { valid: false; reason: 'timeout' | 'invalid_feed' | 'network_error' | 'http_error' | 'resource_limit'; message: string };
 
 // === Constants ===
 
 const MAX_URL_LENGTH = 2048;
-const PROBE_TIMEOUT_MS = 10_000;
+const PROBE_TIMEOUT_MS = 15_000;
 
 // === Synchronous URL Format Validation ===
 
@@ -52,60 +54,18 @@ export function validateUrl(url: string): ValidationResult {
 /**
  * Fetches a URL and attempts to parse it as an RSS 2.0 or Atom 1.0 feed.
  * Returns the feed title on success, or a typed error reason on failure.
- * Uses a 10-second AbortController timeout.
+ * Shares the refresh request policy and 15-second timeout.
  */
 export async function probeUrl(url: string): Promise<ProbeResult> {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
-
   try {
-    const response = await fetch(url, {
-      signal: controller.signal,
-      headers: {
-        'Accept': 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*',
-      },
-    });
-
-    if (!response.ok) {
-      return {
-        valid: false,
-        reason: 'network_error',
-        message: `Server responded with status ${response.status}`,
-      };
-    }
-
-    const text = await response.text();
-    return parseFeedContent(text);
+    const feed = await fetchParsedFeed(url, PROBE_TIMEOUT_MS);
+    return { valid: true, title: feed.feedTitle || 'Untitled Feed' };
   } catch (error: unknown) {
-    if (error instanceof Error && error.name === 'AbortError') {
-      return { valid: false, reason: 'timeout', message: 'Feed fetch timed out after 10 seconds' };
-    }
-    const message = error instanceof Error ? error.message : 'Unknown network error';
-    return { valid: false, reason: 'network_error', message };
-  } finally {
-    clearTimeout(timeoutId);
+    const kind = error instanceof FeedError ? error.kind : 'network_error';
+    return {
+      valid: false,
+      reason: kind === 'parse_error' ? 'invalid_feed' : kind,
+      message: error instanceof Error ? error.message : 'Network error',
+    };
   }
-}
-
-/**
- * Parses response text to determine if it's a valid RSS 2.0 or Atom 1.0 feed.
- * Extracts the feed title on success.
- */
-function parseFeedContent(text: string): ProbeResult {
-  const trimmed = text.trim();
-
-  // Check for RSS 2.0 root element
-  const isRss = /<rss[\s>]/i.test(trimmed);
-  // Check for Atom 1.0 root element
-  const isAtom = /<feed[\s>]/i.test(trimmed);
-
-  if (!isRss && !isAtom) {
-    return { valid: false, reason: 'invalid_feed', message: 'Response is not a valid RSS 2.0 or Atom 1.0 feed' };
-  }
-
-  // Extract title from <title> element
-  const titleMatch = trimmed.match(/<title[^>]*>(.*?)<\/title>/i);
-  const title = titleMatch?.[1]?.trim() || 'Untitled Feed';
-
-  return { valid: true, title };
 }

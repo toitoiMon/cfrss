@@ -17,7 +17,7 @@
  */
 
 import { navigate } from '../../router.js';
-import { getArticles, getSubscriptions, getCategories, refreshFeeds, setTheme } from '../../services/api.js';
+import { getArticles, getSubscriptions, getCategories, refreshFeeds, refreshFeedback, setTheme } from '../../services/api.js';
 import { t, onLanguageChange } from '../../services/i18n.js';
 import { applyTheme, getCurrentTheme, THEMES } from '../../services/theme.js';
 import {
@@ -85,6 +85,8 @@ export interface MobileArticleListOptions {
 export class MobileArticleList {
   private container: HTMLElement;
   private element: HTMLElement;
+  private refreshMessage = '';
+  private refreshStatusEl: HTMLElement | null = null;
   private articles: MobileArticle[] = [];
   private feeds: Subscription[] = [];
   private categories: Category[] = [];
@@ -205,9 +207,13 @@ export class MobileArticleList {
 
   private async handleRefresh(): Promise<void> {
     try {
-      await refreshFeeds();
-    } catch {
-      // surfaced by the reload below
+      this.refreshMessage = refreshFeedback(await refreshFeeds());
+    } catch (error) {
+      this.refreshMessage = error instanceof Error ? error.message : t('refresh_failed');
+    }
+    if (this.refreshStatusEl) {
+      this.refreshStatusEl.textContent = this.refreshMessage;
+      this.refreshStatusEl.hidden = !this.refreshMessage;
     }
     this.articles = [];
     this.offset = 0;
@@ -269,6 +275,12 @@ export class MobileArticleList {
     controls.appendChild(btnGroup);
 
     this.element.appendChild(controls);
+
+    this.refreshStatusEl = document.createElement('p');
+    this.refreshStatusEl.setAttribute('role', 'status');
+    this.refreshStatusEl.textContent = this.refreshMessage;
+    this.refreshStatusEl.hidden = !this.refreshMessage;
+    this.element.appendChild(this.refreshStatusEl);
 
     // ---- Scroll list ----
     const scroll = document.createElement('div');
