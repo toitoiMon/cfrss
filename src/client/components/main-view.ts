@@ -14,31 +14,12 @@ import { FeedTree } from './feed-tree.js';
 import { ArticleView } from './article/ArticleView.js';
 import { t } from '../services/i18n.js';
 import type { Subscription, Category } from '../../types/index.js';
+import { filterFromRoute, filterQuery, type ArticleFilter as PaneFilter } from '../services/article-filter.js';
 
 const MAIN_ROUTES = new Set(['home', 'articles', 'article-detail']);
 
 export function isMainRoute(path: string): boolean {
   return MAIN_ROUTES.has(path);
-}
-
-interface PaneFilter {
-  feedId: string | null;
-  categoryId: string | null;
-}
-
-/** Extract the filter from route query params. */
-function filterFromRoute(route: Route): PaneFilter {
-  return {
-    feedId: route.query.subscription ?? null,
-    categoryId: route.query.category ?? null,
-  };
-}
-
-/** Build the query string preserving the filter for detail URLs. */
-function filterQuery(filter: PaneFilter): string {
-  if (filter.feedId) return `?subscription=${filter.feedId}`;
-  if (filter.categoryId) return `?category=${filter.categoryId}`;
-  return '';
 }
 
 export class MainView {
@@ -85,9 +66,9 @@ export class MainView {
       if (selection === null) {
         navigate('/articles');
       } else if (selection.startsWith('cat:')) {
-        navigate(`/articles?category=${selection.slice(4)}`);
+        navigate(`/articles${filterQuery({ feedId: null, categoryId: selection.slice(4) })}`);
       } else {
-        navigate(`/articles?subscription=${selection}`);
+        navigate(`/articles${filterQuery({ feedId: selection, categoryId: null })}`);
       }
     });
 

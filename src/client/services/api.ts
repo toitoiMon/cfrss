@@ -7,6 +7,7 @@
 
 import { t } from './i18n.js';
 import { getDeviceId } from './device.js';
+import type { EudicCategory, EudicWord, EudicAddInput, EudicAddResult } from '../../types/eudic.js';
 import type {
   Subscription,
   Category,
@@ -321,6 +322,21 @@ async function apiRequest<T>(
 }
 
 // === Subscription API ===
+
+// Personal study-list requests are manual and NEVER retried, including reads.
+// These calls carry the reader login only. The upstream secret stays in Worker.
+export async function getEudicCategories(): Promise<EudicCategory[]> {
+  return (await apiRequest<{ categories: EudicCategory[] }>('GET', '/api/eudic/categories', undefined, { retries: 0 })).categories;
+}
+export async function getEudicWord(word: string): Promise<EudicWord | null> {
+  return (await apiRequest<{ word: EudicWord | null }>('GET', `/api/eudic/word?${new URLSearchParams({ word })}`, undefined, { retries: 0 })).word;
+}
+export async function getEudicWords(categoryId: string, page = 0): Promise<EudicWord[]> {
+  return (await apiRequest<{ words: EudicWord[] }>('GET', `/api/eudic/words?${new URLSearchParams({ categoryId, page: String(page) })}`, undefined, { retries: 0 })).words;
+}
+export function addEudicWord(input: EudicAddInput): Promise<EudicAddResult> {
+  return apiRequest('POST', '/api/eudic/word', input, { retries: 0 });
+}
 
 /**
  * Get all subscriptions.

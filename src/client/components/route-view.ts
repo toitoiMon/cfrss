@@ -9,6 +9,7 @@ import { Route } from '../router.js';
 import { navigate } from '../router.js';
 import { getCurrentArticleId } from '../state.js';
 import { t } from '../services/i18n.js';
+import { filterFromRoute, filterQuery } from '../services/article-filter.js';
 import { DailyDigestCard } from './digest/DailyDigestCard.js';
 import { SubscriptionList } from './subscription/SubscriptionList.js';
 import { ArticleView } from './article/ArticleView.js';
@@ -32,24 +33,6 @@ interface Mountable {
  * swipe navigation knows the neighbor articles.
  */
 let lastArticleIds: string[] = [];
-
-/**
- * Rebuild the filter query string for a detail URL.
- *
- * The detail view does not use it, but the read-aloud queue is scoped by the
- * filter the user is browsing — dropping it here would silently widen the
- * queue to every feed. Precedence matches `filterFromRoute` in main-view.ts.
- */
-function filterQuery(query: Record<string, string>): string {
-  const params = new URLSearchParams();
-  if (query.subscription) {
-    params.set('subscription', query.subscription);
-  } else if (query.category) {
-    params.set('category', query.category);
-  }
-  const value = params.toString();
-  return value ? `?${value}` : '';
-}
 
 export class RouteView {
   private container: HTMLElement;
@@ -93,19 +76,6 @@ export class RouteView {
     this.container.appendChild(view);
 
     switch (this.route.path) {
-      case 'home': {
-        // Centered single-card layout (loading orb / digest body).
-        view.classList.add('route-view--digest');
-        const card = new DailyDigestCard(view);
-        await card.init();
-        if (gen !== this.generation) {
-          card.destroy();
-          return;
-        }
-        this.mounted = card;
-        break;
-      }
-
       case 'subscriptions': {
         const list = new SubscriptionList();
         view.appendChild(list.getElement());
@@ -113,6 +83,7 @@ export class RouteView {
         break;
       }
 
+      case 'home':
       case 'articles': {
         // Only the mobile layout reaches here. `DesktopLayout` forks on
         // `isMainRoute()`, and `'articles'` is a main route, so desktop mounts
@@ -120,12 +91,13 @@ export class RouteView {
         // never constructs this view. Hence the compact Folo-style card list
         // is the only list this case needs — see test/desktop-routing.test.ts,
         // which pins that invariant.
+        const filter = filterFromRoute(this.route);
         const list = new MobileArticleList({
           container: view,
-          feedId: this.route.query.subscription ?? null,
-          categoryId: this.route.query.category ?? null,
-          onSelect: (id) => navigate(`/articles/${id}${filterQuery(this.route.query)}`),
+          ...filter,
+          onSelect: (id) => navigate(`/articles/${encodeURIComponent(id)}${filterQuery(filter)}`),
         });
+        this.mounted = list;
         await list.init();
         if (gen !== this.generation) {
           list.destroy();

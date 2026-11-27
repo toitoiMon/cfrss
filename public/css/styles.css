@@ -3793,3 +3793,21 @@ select.tts-config-panel__select:disabled {
     max-width: 30%;
   }
 }
+
+/* Phase 2: native form controls reuse the existing theme tokens. */
+.mobile-articles__filter { display: flex; align-items: center; gap: 8px; padding: 0 16px 10px; flex-shrink: 0; }
+.mobile-articles__filter span { flex-shrink: 0; font-size: 13px; }
+.mobile-articles__filter select, .eudic-panel input, .eudic-panel textarea, .eudic-panel select {
+  min-width: 0; min-height: 44px; width: 100%; box-sizing: border-box;
+  border: 1px solid var(--color-border-strong); border-radius: 4px;
+  background: var(--color-surface); color: var(--color-text-primary);
+  font: inherit; padding: 8px;
+}
+.eudic-panel { padding: 12px; margin: 12px 0; border: 1px solid var(--color-border-strong); color: var(--color-text-primary); background: var(--color-surface); }
+.eudic-panel h2 { font-size: 1.1rem; margin: 0 0 8px; }
+.eudic-panel label { display: flex; flex-direction: column; gap: 4px; margin: 10px 0; }
+.eudic-panel__actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.eudic-panel__actions button { min-height: 44px; white-space: normal; }
+.eudic-panel [role="status"], .eudic-panel__results { overflow-wrap: anywhere; }
+.eudic-panel__results p { white-space: pre-wrap; }
+.article-view-body [data-duplicate-title="true"] { display: none !important; }

@@ -8,6 +8,7 @@ import { deviceMiddleware } from './middleware/device';
 import { errorHandler } from './middleware/errorHandler';
 import { handleGetTheme, handleSetTheme, handleGetLanguage, handleSetLanguage } from './handlers/config';
 import { handleGetVersion } from './handlers/version';
+import { handleEudicCategories, handleEudicWord, handleEudicWords, handleEudicAddWord } from './handlers/eudic';
 import { handleChangePassword, handleResetPassword, handleGetPasswordStatus } from './handlers/auth';
 import { handleListCategories, handleCreateCategory, handleRenameCategory, handleDeleteCategory } from './handlers/categories';
 import {
@@ -62,6 +63,12 @@ app.use('*', deviceMiddleware());
 
 // --- Meta ---
 app.get('/api/version', handleGetVersion);
+
+// Personal French study lists, behind the same login as the reader.
+app.get('/api/eudic/categories', handleEudicCategories);
+app.get('/api/eudic/word', handleEudicWord);
+app.get('/api/eudic/words', handleEudicWords);
+app.post('/api/eudic/word', handleEudicAddWord);
 
 // --- Subscription Management ---
 app.get('/api/subscriptions', handleListSubscriptions);

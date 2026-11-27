@@ -153,9 +153,9 @@ function installDom(): void {
     if (url.startsWith('/api/articles?')) {
       payload = { articles: emptyArticles ? [] : ARTICLES, truncated: true, limit: 20, offset: 0 };
     } else if (url.startsWith('/api/subscriptions')) {
-      payload = { subscriptions: [{ id: 's1', url: 'https://example.com/feed.xml', title: 'Example Feed' }] };
+      payload = { subscriptions: [{ id: 's1', url: 'https://example.com/feed.xml', title: 'Example Feed', categoryId: 'c1' }] };
     } else if (url.startsWith('/api/categories')) {
-      payload = { categories: [] };
+      payload = { categories: [{ id: 'c1', name: 'French', order: 0 }] };
     }
 
     return Promise.resolve({
@@ -169,6 +169,7 @@ function installDom(): void {
   (globalThis as unknown as { document: typeof doc }).document = doc;
   (globalThis as unknown as { window: unknown }).window = {
     matchMedia: () => ({ matches: false }),
+    location: { hash: '' },
     fetch: stubFetch,
   };
   // The API client calls the global fetch directly (not window.fetch)
@@ -417,4 +418,32 @@ describe('MobileArticleList', () => {
 
     list.destroy();
   });
+  it('offers all articles, shared categories and feeds in the mobile filter menu', async () => {
+    const { MobileArticleList } = await import('../../../src/client/components/mobile/MobileArticleList');
+    const list = new MobileArticleList({ container: new StubEl('div') as unknown as HTMLElement, categoryId: 'c1' });
+    await list.init();
+    const el = list.getElement() as unknown as StubEl;
+    const select = el.find((e) => e.tagName === 'SELECT')!;
+    expect(select.value).toBe('cat:c1');
+    expect(select.findAll((e) => e.tagName === 'OPTION').map((e) => e.value)).toEqual(['', 'cat:c1', 'feed:s1']);
+    expect(fetchCalls.some((c) => c.url.includes('categoryId=c1'))).toBe(true);
+    select.value = 'feed:s1';
+    select.dispatch('change');
+    expect(window.location.hash).toBe('#/articles?subscription=s1');
+    select.value = '';
+    select.dispatch('change');
+    expect(window.location.hash).toBe('#/articles');
+    list.destroy();
+  });
+
+  it('shows the selected feed and requests the same subscription filter as desktop', async () => {
+    const { MobileArticleList } = await import('../../../src/client/components/mobile/MobileArticleList');
+    const list = new MobileArticleList({ container: new StubEl('div') as unknown as HTMLElement, feedId: 's1' });
+    await list.init();
+    const select = (list.getElement() as unknown as StubEl).find((e) => e.tagName === 'SELECT')!;
+    expect(select.value).toBe('feed:s1');
+    expect(fetchCalls.some((c) => c.url.includes('subscriptionId=s1'))).toBe(true);
+    list.destroy();
+  });
+
 });

@@ -6,6 +6,7 @@ declare namespace Cloudflare {
     DB: D1Database;
     ENCRYPTION_KEY: string;
     AUTH_TOKEN: string;
+    EUDIC_AUTHORIZATION?: string;
     CF_VERSION_METADATA?: {
       id: string;
       tag?: string;

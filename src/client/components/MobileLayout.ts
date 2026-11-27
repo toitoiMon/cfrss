@@ -25,9 +25,9 @@ export class MobileLayout {
   private unsubscribeLang: (() => void) | null = null;
 
   private static readonly NAV_ITEMS: NavItem[] = [
-    { href: '#/', icon: '🏠', labelKey: 'home', route: 'home' },
     { href: '#/articles', icon: '📰', labelKey: 'articles', route: 'articles' },
     { href: '#/bookmarks', icon: '🔖', labelKey: 'bookmarks', route: 'bookmarks' },
+    { href: '#/digest', icon: '☀️', labelKey: 'digest', route: 'digest' },
     { href: '#/subscriptions', icon: '📡', labelKey: 'subscriptions', route: 'subscriptions' },
     { href: '#/settings', icon: '⚙️', labelKey: 'settings', route: 'settings' },
   ];
@@ -115,7 +115,7 @@ export class MobileLayout {
    */
   private isNavItemActive(route: string): boolean {
     if (route === 'articles') {
-      return this.currentRoute.path === 'articles' || this.currentRoute.path === 'article-detail';
+      return ['home', 'articles', 'article-detail'].includes(this.currentRoute.path);
     }
     return this.currentRoute.path === route;
   }

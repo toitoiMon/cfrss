@@ -36,6 +36,7 @@ import {
   getDailyDigest,
   generateDailyDigest,
   ApiError,
+  getEudicCategories, getEudicWord, getEudicWords, addEudicWord,
 } from '../../src/client/services/api.js';
 
 // Mock fetch globally
@@ -463,4 +464,30 @@ describe('API Client', () => {
       }
     });
   });
+  describe('French study-list requests', () => {
+    it('uses Worker endpoints and the existing reader login without an upstream secret', async () => {
+      mockFetch.mockResolvedValueOnce(jsonResponse({ categories: [] }));
+      await getEudicCategories();
+      expect(mockFetch.mock.calls[0][0]).toBe('/api/eudic/categories');
+      expect(mockFetch.mock.calls[0][1].headers.Authorization).toBe('Bearer test-token-123');
+    });
+    it('encodes words and list categories', async () => {
+      mockFetch.mockResolvedValueOnce(jsonResponse({ word: null })).mockResolvedValueOnce(jsonResponse({ words: [] }));
+      await getEudicWord('été & hiver');
+      await getEudicWords('a&b', 2);
+      expect(mockFetch.mock.calls[0][0]).toBe('/api/eudic/word?word=%C3%A9t%C3%A9+%26+hiver');
+      expect(mockFetch.mock.calls[1][0]).toBe('/api/eudic/words?categoryId=a%26b&page=2');
+    });
+    it('does not retry failed writes or 5xx responses', async () => {
+      mockFetch.mockResolvedValueOnce(errorResponse(502, { code: 'EUDIC_WRITE_UNCERTAIN', message: 'Check first', retryable: false }));
+      await expect(addEudicWord({ word: 'été', categoryId: '1', contextLine: 'En été.' })).rejects.toMatchObject({ code: 'EUDIC_WRITE_UNCERTAIN' });
+      expect(mockFetch).toHaveBeenCalledOnce();
+    });
+    it('does not retry read network failures', async () => {
+      mockFetch.mockRejectedValueOnce(new Error('offline'));
+      await expect(getEudicCategories()).rejects.toMatchObject({ code: 'NETWORK_ERROR' });
+      expect(mockFetch).toHaveBeenCalledOnce();
+    });
+  });
+
 });

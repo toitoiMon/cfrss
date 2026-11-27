@@ -17,6 +17,7 @@
  */
 
 import { navigate } from '../../router.js';
+import { filterSelectionRoute } from '../../services/article-filter.js';
 import { getArticles, getSubscriptions, getCategories, refreshFeeds, refreshFeedback, setTheme } from '../../services/api.js';
 import { t, onLanguageChange } from '../../services/i18n.js';
 import { applyTheme, getCurrentTheme, THEMES } from '../../services/theme.js';
@@ -109,6 +110,8 @@ export class MobileArticleList {
   private themeBtn: HTMLButtonElement | null = null;
   private unreadBtn: HTMLButtonElement | null = null;
   private allBtn: HTMLButtonElement | null = null;
+  private destroyed = false;
+  private metadataError = false;
 
   constructor(options: MobileArticleListOptions) {
     this.container = options.container;
@@ -132,13 +135,15 @@ export class MobileArticleList {
       this.feeds = subs;
       this.categories = cats;
     } catch {
-      // Metadata is cosmetic — render without it
+      this.metadataError = true;
     }
+    if (this.destroyed) return;
     this.render();
     await this.loadMore();
   }
 
   destroy(): void {
+    this.destroyed = true;
     this.unsubLang?.();
     this.unsubLang = null;
     this.scrollEl?.removeEventListener('scroll', this.handleScroll);
@@ -178,6 +183,7 @@ export class MobileArticleList {
         limit: PAGE_SIZE,
         offset: this.offset,
       });
+      if (this.destroyed) return;
       for (const a of data.articles) {
         this.articles.push({
           ...a,
@@ -275,6 +281,44 @@ export class MobileArticleList {
     controls.appendChild(btnGroup);
 
     this.element.appendChild(controls);
+
+    // Native select is keyboard/touch accessible and works on older E-Ink browsers.
+    const filterLabel = document.createElement('label');
+    filterLabel.className = 'mobile-articles__filter';
+    const caption = document.createElement('span');
+    caption.textContent = t('feed_category_filter');
+    const select = document.createElement('select');
+    select.setAttribute('aria-label', t('feed_category_filter'));
+    const option = (value: string, label: string): HTMLOptionElement => {
+      const el = document.createElement('option');
+      el.value = value;
+      el.textContent = label;
+      return el;
+    };
+    select.appendChild(option('', t('all_articles')));
+    const categoryGroup = document.createElement('optgroup');
+    categoryGroup.label = t('categories');
+    for (const category of this.categories) categoryGroup.appendChild(option(`cat:${category.id}`, category.name));
+    select.appendChild(categoryGroup);
+    const feedGroup = document.createElement('optgroup');
+    feedGroup.label = t('feeds');
+    for (const feed of this.feeds) feedGroup.appendChild(option(`feed:${feed.id}`, feed.title));
+    select.appendChild(feedGroup);
+    const selected = this.feedId ? `feed:${this.feedId}` : this.categoryId ? `cat:${this.categoryId}` : '';
+    if (selected && ![...this.feeds.map((f) => `feed:${f.id}`), ...this.categories.map((c) => `cat:${c.id}`)].includes(selected)) {
+      select.appendChild(option(selected, this.headerTitle()));
+    }
+    select.value = selected;
+    select.addEventListener('change', () => navigate(filterSelectionRoute(select.value)));
+    filterLabel.appendChild(caption);
+    filterLabel.appendChild(select);
+    this.element.appendChild(filterLabel);
+    if (this.metadataError) {
+      const message = document.createElement('p');
+      message.setAttribute('role', 'status');
+      message.textContent = t('filter_metadata_failed');
+      this.element.appendChild(message);
+    }
 
     this.refreshStatusEl = document.createElement('p');
     this.refreshStatusEl.setAttribute('role', 'status');
