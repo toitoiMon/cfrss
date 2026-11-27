@@ -11,7 +11,7 @@ async function respond(c: C, action: () => Promise<unknown>): Promise<Response> 
     const safe = error instanceof EudicError ? error : new EudicError('EUDIC_UNAVAILABLE', '法语助手暂时不可用，请稍后手动重试。', 503);
     if (safe.retryAfter) c.header('Retry-After', String(safe.retryAfter));
     return c.json({ code: safe.code, message: safe.message, retryable: false,
-      ...(safe.retryAfter ? { details: { retryAfter: safe.retryAfter } } : {}) }, safe.status as 400 | 409 | 429 | 502 | 503 | 504);
+      ...(safe.retryAfter ? { details: { retryAfter: safe.retryAfter } } : {}) }, safe.status as 400 | 409 | 429 | 500 | 502 | 503 | 504);
   }
 }
 

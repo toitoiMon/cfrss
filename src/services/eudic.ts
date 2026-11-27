@@ -125,14 +125,27 @@ class EudicSession {
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    let phase: 'request' | 'fetch' | 'response' = 'request';
     try {
-      const response = await fetch(url.href, {
+      // Construct with the native Worker API before network access. Unsupported
+      // Request options must not be misreported as DNS/network timeouts.
+      const request = new Request(url.href, {
         method: body === undefined ? 'GET' : 'POST',
         headers: { Authorization: this.authorization, Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
-        redirect: 'error', // Never forward authorization to a redirect target.
+        redirect: 'manual', // workerd supports follow/manual, not error.
       });
+      phase = 'fetch';
+      const response = await fetch(request);
+      phase = 'response';
+      if (response.status >= 300 && response.status < 400) {
+        // Reject every redirect, including same-origin ones. Never read/relay
+        // Location or send another request with the authorization header.
+        try { await response.body?.cancel(); } catch { /* keep the redirect classification */ }
+        if (body !== undefined) throw new EudicError('EUDIC_WRITE_UNCERTAIN', '法语助手返回重定向，未跟随；收藏结果尚未确认，请先查询该词，勿直接重复添加。');
+        throw new EudicError('EUDIC_REDIRECT_BLOCKED', '法语助手返回重定向，已停止请求以保护授权信息。');
+      }
       if (response.status === 403 || response.status === 429) {
         const retry = response.headers.get('Retry-After');
         const seconds = retry && /^\d+$/.test(retry) ? Number(retry)
@@ -173,8 +186,11 @@ class EudicSession {
     } catch (error) {
       if (error instanceof EudicError) throw error;
       // Never attach raw fetch errors, response bodies or authorization as cause.
+      if (phase === 'request') throw new EudicError('EUDIC_REQUEST_ERROR', '无法构造法语助手请求，请检查 Worker 运行时兼容性与授权配置。', 500);
       if (body !== undefined) throw new EudicError('EUDIC_WRITE_UNCERTAIN', '收藏结果尚未确认，请先查询该词，勿直接重复添加。');
-      throw new EudicError(controller.signal.aborted ? 'EUDIC_TIMEOUT' : 'EUDIC_NETWORK_ERROR', '无法连接法语助手，请稍后手动重试。', 504);
+      if (controller.signal.aborted) throw new EudicError('EUDIC_TIMEOUT', '法语助手请求超时，请稍后手动重试。', 504);
+      if (phase === 'response') throw new EudicError('EUDIC_RESPONSE_ERROR', '读取法语助手响应失败，请稍后手动重试。');
+      throw new EudicError('EUDIC_NETWORK_ERROR', '无法连接法语助手，请稍后手动重试。');
     } finally { clearTimeout(timer); }
   }
 

@@ -52,17 +52,17 @@ describe('Worker French study-list API (mocked upstream only)', () => {
     const response = await request('categories?language=en');
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ categories: categories.data });
-    const [url, options] = mockFetch.mock.calls[0];
-    expect(url).toBe('https://api.frdic.com/api/open/v1/studylist/category?language=fr');
-    expect(options?.headers).toMatchObject({ Authorization: authorization });
-    expect(options?.redirect).toBe('error');
+    const upstream = mockFetch.mock.calls[0][0] as Request;
+    expect(upstream.url).toBe('https://api.frdic.com/api/open/v1/studylist/category?language=fr');
+    expect(upstream.headers.get('Authorization')).toBe(authorization);
+    expect(upstream.redirect).toBe('manual');
     expect(response.headers.get('Cache-Control')).toBe('no-store');
     expect(response.headers.get('Authorization')).toBeNull();
   });
   it('returns a found word as a safe projection, preserving its context and category IDs', async () => {
     mockFetch.mockResolvedValueOnce(json({ word: 'éclair', exp: '闪电', context_line: 'Original context', category_ids: [0, '123'], star: 3, note: 'Never changed', unknown: authorization }));
     expect(await (await request('word?word=%C3%A9clair')).json()).toEqual({ word: { word: 'éclair', exp: '闪电', context_line: 'Original context', category_ids: ['0', '123'], star: 3 } });
-    expect(new URL(String(mockFetch.mock.calls[0][0])).searchParams.get('word')).toBe('éclair');
+    expect(new URL((mockFetch.mock.calls[0][0] as Request).url).searchParams.get('word')).toBe('éclair');
   });
   it('treats a word 404 as not saved, not a dictionary definition result', async () => {
     mockFetch.mockResolvedValueOnce(new Response(null, { status: 404 }));
@@ -71,7 +71,7 @@ describe('Worker French study-list API (mocked upstream only)', () => {
   it('reads exactly one requested list page with the documented page bounds', async () => {
     mockFetch.mockResolvedValueOnce(json({ data: [{ word: 'bonjour' }], message: '' }));
     expect(await (await request('words?categoryId=0&page=50')).json()).toEqual({ words: [{ word: 'bonjour' }], page: 50, pageSize: 20 });
-    const query = new URL(String(mockFetch.mock.calls[0][0])).searchParams;
+    const query = new URL((mockFetch.mock.calls[0][0] as Request).url).searchParams;
     expect(['language', 'category_id', 'page', 'page_size'].map((key) => query.get(key))).toEqual(['fr', '0', '50', '20']);
   });
   it.each(['-1', '51', '1.5', '1x'])('rejects invalid page %s without calling upstream', async (page) => {
@@ -83,9 +83,9 @@ describe('Worker French study-list API (mocked upstream only)', () => {
     const response = await request('word', { ...input, language: 'en', note: 'do not forward', star: 5, authorization: 'do not forward' });
     expect(await response.json()).toEqual({ status: 'added', word: null });
     expect(mockFetch).toHaveBeenCalledTimes(3);
-    const [, options] = mockFetch.mock.calls[2];
-    expect(options?.method).toBe('POST');
-    expect(JSON.parse(options?.body as string)).toEqual({ language: 'fr', word: input.word, context_line: input.contextLine, category_ids: [input.categoryId] });
+    const upstream = mockFetch.mock.calls[2][0] as Request;
+    expect(upstream.method).toBe('POST');
+    expect(await upstream.json()).toEqual({ language: 'fr', word: input.word, context_line: input.contextLine, category_ids: [input.categoryId] });
     const gate = await env.DB.prepare("SELECT value FROM config WHERE key='eudic_request_gate_v1'").first<{ value: string }>();
     expect(gate?.value).not.toContain(authorization);
     expect(gate?.value).not.toContain(input.word);
@@ -97,7 +97,7 @@ describe('Worker French study-list API (mocked upstream only)', () => {
     mockFetch.mockResolvedValueOnce(json(categories)).mockResolvedValueOnce(json({ ...existing, note: 'Original note' }));
     expect(await (await request('word', input)).json()).toEqual({ status: 'duplicate', word: existing });
     expect(mockFetch).toHaveBeenCalledTimes(2);
-    expect(mockFetch.mock.calls.every(([, options]) => options?.method === 'GET')).toBe(true);
+    expect(mockFetch.mock.calls.every(([upstream]) => (upstream as Request).method === 'GET')).toBe(true);
   });
   it('rejects guessed categories before checking or writing a word', async () => {
     mockFetch.mockResolvedValueOnce(json(categories));
@@ -220,9 +220,9 @@ describe('Worker French study-list API (mocked upstream only)', () => {
   it('aborts a stalled request and reports a timeout without retrying', async () => {
     let entered!: () => void;
     const ready = new Promise<void>((resolve) => { entered = resolve; });
-    mockFetch.mockImplementationOnce((_url, options) => {
+    mockFetch.mockImplementationOnce((upstream) => {
       entered();
-      return new Promise((_resolve, reject) => options!.signal!.addEventListener('abort', () => reject(new Error('synthetic abort'))));
+      return new Promise((_resolve, reject) => (upstream as Request).signal.addEventListener('abort', () => reject(new Error('synthetic abort'))));
     });
     vi.useFakeTimers();
     try {
@@ -238,8 +238,18 @@ describe('Worker French study-list API (mocked upstream only)', () => {
   it('distinguishes network failures without logging raw error details', async () => {
     mockFetch.mockRejectedValueOnce(new Error(authorization));
     const response = await request('categories');
-    expect(response.status).toBe(504);
+    expect(response.status).toBe(502);
     expect((await response.json() as { code: string }).code).toBe('EUDIC_NETWORK_ERROR');
+    expect(mockFetch).toHaveBeenCalledOnce();
+  });
+  it('classifies a response stream failure separately without exposing raw details', async () => {
+    const log = vi.spyOn(console, 'error');
+    const body = new ReadableStream({ start(controller) { controller.error(new Error(authorization)); } });
+    mockFetch.mockResolvedValueOnce(new Response(body));
+    const response = await request('categories');
+    expect(response.status).toBe(502);
+    expect(await response.json()).toMatchObject({ code: 'EUDIC_RESPONSE_ERROR', retryable: false });
+    expect(log).not.toHaveBeenCalled();
     expect(mockFetch).toHaveBeenCalledOnce();
   });
 });

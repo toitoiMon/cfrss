@@ -5,6 +5,15 @@ const poolOptions = {
   wrangler: { configPath: './wrangler.toml' },
   miniflare: {
     d1Databases: ['DB'],
+    // Keep the native workerd fetch/Request path, but route outbound traffic to
+    // a local Worker fixture. Unmatched requests cannot reach the Internet.
+    outboundService: 'eudic-runtime-upstream',
+    workers: [{
+      name: 'eudic-runtime-upstream',
+      modules: true,
+      scriptPath: './test/fixtures/eudic-upstream.worker.js',
+      compatibilityDate: '2024-12-30',
+    }],
   },
 };
 
