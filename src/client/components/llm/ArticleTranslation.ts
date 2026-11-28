@@ -1,3 +1,4 @@
+import { readAIResponse, aiErrorMessage } from '../../services/llm-response';
 /**
  * ArticleTranslation — displays LLM-translated article content.
  * Calls POST /api/llm/translate with articleId and targetLanguage.
@@ -76,6 +77,8 @@ export class ArticleTranslation {
   private onShowOriginal: () => void;
   private state: TranslationState = 'idle';
   private translatedContent = '';
+  private errorMessage = '';
+  private lastForce = false;
   private displayMode: TranslationDisplayMode = resolveInitialDisplayMode();
   private targetLanguage: TargetLanguage = resolveInitialTargetLanguage();
   private abortController: AbortController | null = null;
@@ -92,7 +95,8 @@ export class ArticleTranslation {
   /**
    * Start the translation process — fetch from API and render progressively.
    */
-  async start(): Promise<void> {
+  async start(force = false): Promise<void> {
+    this.lastForce = force;
     this.state = 'loading';
     this.translatedContent = '';
     this.render();
@@ -105,29 +109,24 @@ export class ArticleTranslation {
       const response = await fetch('/api/llm/translate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ articleId: this.articleId, targetLanguage: this.targetLanguage }),
+        body: JSON.stringify({ articleId: this.articleId, targetLanguage: this.targetLanguage, force }),
         signal,
       });
 
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-
-      const contentType = response.headers.get('content-type') ?? '';
-
-      if (contentType.includes('text/event-stream')) {
-        // Streaming SSE response
-        await this.readStream(response, signal);
-      } else {
-        // Cached JSON response
-        // Cache-hit responses are { cached: true, content }
-        const data = await response.json() as { content?: string };
-        this.translatedContent = data.content ?? '';
-        this.state = 'done';
-        this.render();
-      }
+      this.state = 'streaming';
+      this.render();
+      const content = await readAIResponse(response, signal, (part, total) => {
+        if (signal.aborted) return;
+        const indicator = this.container.querySelector('.translation-streaming-indicator');
+        if (indicator) indicator.textContent = `${t('translating')} ${part}/${total}`;
+      });
+      if (signal.aborted) return;
+      this.translatedContent = content;
+      this.state = 'done';
+      this.render();
     } catch (err: unknown) {
       if (signal.aborted) return;
+      this.errorMessage = aiErrorMessage(err);
       this.state = 'error';
       this.render();
     }
@@ -168,72 +167,6 @@ export class ArticleTranslation {
     this.persistTargetLanguage();
     this.retryCount = 0;
     void this.start();
-  }
-
-  /**
-   * Read an SSE stream and progressively display translated content.
-   */
-  private async readStream(response: Response, signal: AbortSignal): Promise<void> {
-    this.state = 'streaming';
-    this.render();
-
-    const reader = response.body?.getReader();
-    if (!reader) {
-      this.state = 'error';
-      this.render();
-      return;
-    }
-
-    const decoder = new TextDecoder();
-    let buffer = '';
-
-    try {
-      while (true) {
-        if (signal.aborted) {
-          reader.cancel();
-          return;
-        }
-
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-
-        // Parse SSE events from buffer
-        const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
-
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            const data = line.slice(6);
-            if (data === '[DONE]') {
-              this.state = 'done';
-              this.render();
-              return;
-            }
-            try {
-              const parsed = JSON.parse(data) as { content?: string };
-              if (parsed.content) {
-                this.translatedContent += parsed.content;
-                this.renderTranslatedText();
-              }
-            } catch {
-              // Non-JSON data line — treat as raw text chunk
-              this.translatedContent += data;
-              this.renderTranslatedText();
-            }
-          }
-        }
-      }
-
-      // Stream ended without [DONE] marker
-      this.state = 'done';
-      this.render();
-    } catch (err: unknown) {
-      if (signal.aborted) return;
-      this.state = 'error';
-      this.render();
-    }
   }
 
   /**
@@ -323,12 +256,21 @@ export class ArticleTranslation {
     });
     toolbar.appendChild(showOriginalBtn);
 
+    if (this.state === 'done') {
+      const regenerate = document.createElement('button');
+      regenerate.type = 'button';
+      regenerate.className = 'translation-regenerate-btn';
+      regenerate.textContent = t('retranslate');
+      regenerate.addEventListener('click', () => void this.start(true));
+      toolbar.appendChild(regenerate);
+    }
+
     // Streaming indicator
     if (this.state === 'streaming') {
       const indicator = document.createElement('span');
       indicator.className = 'translation-streaming-indicator';
-      indicator.setAttribute('aria-hidden', 'true');
-      indicator.textContent = '●';
+      indicator.setAttribute('role', 'status');
+      indicator.textContent = t('translating');
       toolbar.appendChild(indicator);
     }
 
@@ -392,19 +334,6 @@ export class ArticleTranslation {
   }
 
   /**
-   * Update just the translated text content without full re-render.
-   */
-  private renderTranslatedText(): void {
-    const translated = this.container.querySelector('.translation-translated .translation-panel-body');
-    if (translated) {
-      translated.innerHTML = this.translatedContent;
-    } else {
-      // First chunk — do a full render to create the structure
-      this.render();
-    }
-  }
-
-  /**
    * Render the error state with retry button.
    */
   private renderError(): void {
@@ -417,7 +346,7 @@ export class ArticleTranslation {
     errorBox.className = 'translation-error';
     errorBox.setAttribute('role', 'alert');
     errorBox.innerHTML = `
-        <span>${this.escapeHtml(t('network_error'))}</span>
+        <span>${this.escapeHtml(this.errorMessage || t('network_error'))}</span>
         ${canRetry ? `
           <button class="translation-retry-btn" type="button"
                   style="min-width:44px;min-height:44px;"
@@ -440,7 +369,7 @@ export class ArticleTranslation {
   private retry(): void {
     this.retryCount++;
     this.abortController?.abort();
-    this.start();
+    void this.start(this.lastForce);
   }
 
   /**

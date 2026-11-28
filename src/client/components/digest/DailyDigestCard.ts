@@ -1,11 +1,12 @@
+import { aiErrorMessage } from '../../services/llm-response';
 /**
  * DailyDigestCard — displays the daily LLM-generated digest on the home page.
  *
  * Behavior:
- * 1. On first visit of the day (local date 00:00-23:59), fetches or generates digest.
+ * 1. On entry, read the server-selected day cache; generation requires a click.
  * 2. If cached digest exists for today → display immediately.
- * 3. If not cached → call POST /api/llm/digest/generate with loading animation.
- * 4. Shows "Skip" button during loading, 30s timeout, max 3 retries.
+ * 3. If not cached → show an explicit generate button. Never generate on entry.
+ * 4. Shows "Skip" button during loading, 120s generation timeout and at most 3 manual generation attempts.
  * 5. If no articles → show "No new content today" message.
  *
  * Requirements: 7.1, 7.2, 7.4, 7.5, 7.6
@@ -23,12 +24,12 @@ export interface DailyDigest {
 
 type DigestState = 'idle' | 'loading' | 'success' | 'error' | 'timeout' | 'empty' | 'skipped';
 
-const TIMEOUT_MS = 30000;
+const TIMEOUT_MS = 120000;
 const MAX_RETRIES = 3;
-const LAST_VISIT_KEY = 'cfrss_digest_last_visit_date';
 
 export class DailyDigestCard {
   private container: HTMLElement;
+  private destroyed = false;
   private state: DigestState = 'idle';
   private digest: DailyDigest | null = null;
   private retryCount = 0;
@@ -44,53 +45,34 @@ export class DailyDigestCard {
    * Initialize the digest card — check if we should load digest today.
    */
   async init(): Promise<void> {
-    const today = this.getTodayDateString();
-
-    // First-visit-of-day detection (local date 00:00-23:59)
-    const lastVisit = localStorage.getItem(LAST_VISIT_KEY);
-
-    if (lastVisit === today) {
-      // Already visited today — attempt to show cached digest
-      await this.fetchCachedDigest(today);
-    } else {
-      // First visit today — mark as visited and load/generate digest
-      localStorage.setItem(LAST_VISIT_KEY, today);
-      await this.fetchCachedDigest(today);
-    }
+    await this.fetchCachedDigest();
   }
 
   /**
    * Clean up resources (abort pending requests, clear timers).
    */
   destroy(): void {
+    this.destroyed = true;
     this.abort();
   }
 
   /**
-   * Get today's date as YYYY-MM-DD in local timezone.
-   */
-  private getTodayDateString(): string {
-    const now = new Date();
-    const year = now.getFullYear();
-    const month = String(now.getMonth() + 1).padStart(2, '0');
-    const day = String(now.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  }
-
-  /**
    * Fetch the cached digest for a given date.
-   * If not cached, triggers generation.
+   * If not cached, waits for a user click.
    */
-  private async fetchCachedDigest(date: string): Promise<void> {
+  private async fetchCachedDigest(): Promise<void> {
     this.setState('loading');
-
+    this.abortController?.abort();
+    this.abortController = new AbortController();
+    const signal = this.abortController.signal;
     try {
-      const response = await fetch(`/api/llm/digest?date=${date}`);
+      const response = await fetch('/api/llm/digest', { signal });
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
       }
 
       const data = (await response.json()) as { digest: DailyDigest | null };
+      if (this.destroyed || signal.aborted) return;
 
       if (data.digest) {
         // Cached digest exists
@@ -101,12 +83,13 @@ export class DailyDigestCard {
           this.setState('success');
         }
       } else {
-        // No cached digest — trigger generation
-        await this.generateDigest();
+        // Cache miss never spends AI quota without a click.
+        this.setState('idle');
       }
     } catch {
-      // Failed to check cache — try generating
-      await this.generateDigest();
+      if (signal.aborted) return;
+      this.errorMessage = t('network_error');
+      this.setState('error');
     }
   }
 
@@ -120,10 +103,11 @@ export class DailyDigestCard {
       return;
     }
 
+    this.retryCount++;
     this.setState('loading');
     this.abortController = new AbortController();
 
-    // Set 30s timeout
+    // Allow bounded generation time; no automatic retry on timeout.
     this.timeoutId = setTimeout(() => {
       this.abortController?.abort();
       this.errorMessage = t('timeout');
@@ -140,7 +124,8 @@ export class DailyDigestCard {
       this.clearTimeout();
 
       if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
+        const error = await response.json() as { code?: string };
+        throw new Error(error.code ?? `LLM_HTTP_${response.status}`);
       }
 
       const data = (await response.json()) as { digest: DailyDigest };
@@ -161,8 +146,7 @@ export class DailyDigestCard {
           this.setState('timeout');
         }
       } else {
-        this.retryCount++;
-        this.errorMessage = t('network_error');
+        this.errorMessage = aiErrorMessage(err);
         this.setState('error');
       }
     }
@@ -171,15 +155,7 @@ export class DailyDigestCard {
   /**
    * Retry digest generation (user clicks retry button).
    */
-  private handleRetry = (): void => {
-    this.retryCount++;
-    if (this.retryCount >= MAX_RETRIES) {
-      this.errorMessage = t('network_error');
-      this.setState('error');
-      return;
-    }
-    this.generateDigest();
-  };
+  private handleRetry = (): void => { void this.generateDigest(); };
 
   /**
    * User clicked "Skip" during loading — hide the loading state.
@@ -212,6 +188,7 @@ export class DailyDigestCard {
    * Update component state and re-render.
    */
   private setState(newState: DigestState): void {
+    if (this.destroyed) return;
     this.state = newState;
     this.render();
   }
@@ -246,9 +223,16 @@ export class DailyDigestCard {
       case 'skipped':
         // Show nothing (or minimal collapsed card)
         return;
-      case 'idle':
-      default:
-        return;
+      case 'idle': {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'digest-btn';
+        button.textContent = t('generate_digest');
+        button.addEventListener('click', () => void this.generateDigest());
+        card.appendChild(button);
+        break;
+      }
+      default: return;
     }
 
     this.container.appendChild(card);

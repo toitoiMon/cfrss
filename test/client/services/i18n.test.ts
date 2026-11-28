@@ -78,7 +78,7 @@ describe('i18n module', () => {
       setLanguage('en');
       expect(t('daily_digest')).toBe('Daily Digest');
       setLanguage('zh');
-      expect(t('daily_digest')).toBe('每日摘要');
+      expect(t('daily_digest')).toBe('每日简报');
     });
 
     it('notifies listeners on language change', () => {

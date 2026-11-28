@@ -120,13 +120,24 @@ export function renderMarkdown(md: string): string {
   }
 
 function inlineMarkdown(text: string): string {
-    // Escape HTML first, then apply inline formatting
-    let s = escapeHtml(text);
+    // Protect links/escaped text before emphasis processing; URLs can contain underscores.
+    const slots: string[] = [];
+    const slot = (html: string) => { slots.push(html); return `\u0000${slots.length - 1}\u0000`; };
+    let raw = text.replace(/\u0000/g, '');
+    raw = raw.replace(/\\([\\[\]()*_`<>#])/g, (_all, char: string) => slot(escapeHtml(char)));
+    raw = raw.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_all, label: string, href: string) => {
+      try {
+        const url = new URL(href);
+        if (!['https:', 'http:'].includes(url.protocol)) return escapeHtml(label);
+        return slot(`<a href="${escapeHtml(url.href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}</a>`);
+      } catch { return escapeHtml(label); }
+    });
+    let s = escapeHtml(raw);
     s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
     s = s.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
     s = s.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/\*(.+?)\*/g, '<em>$1</em>');
-    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+    s = s.replace(/\u0000(\d+)\u0000/g, (_all, index: string) => slots[Number(index)] ?? '');
     return s;
   }
 

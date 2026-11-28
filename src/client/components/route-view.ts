@@ -10,7 +10,7 @@ import { navigate } from '../router.js';
 import { getCurrentArticleId } from '../state.js';
 import { t } from '../services/i18n.js';
 import { filterFromRoute, filterQuery } from '../services/article-filter.js';
-import { DailyDigestCard } from './digest/DailyDigestCard.js';
+import { DiscoverView } from './digest/DiscoverView.js';
 import { SubscriptionList } from './subscription/SubscriptionList.js';
 import { ArticleView } from './article/ArticleView.js';
 import { BookmarksView } from './bookmark/BookmarksView.js';
@@ -85,6 +85,7 @@ export class RouteView {
 
       case 'home':
       case 'articles': {
+        view.classList.add('route-view--article-list');
         // Only the mobile layout reaches here. `DesktopLayout` forks on
         // `isMainRoute()`, and `'articles'` is a main route, so desktop mounts
         // `MainView` (the three-pane shell with FeedTree + ArticlePane) and
@@ -129,8 +130,11 @@ export class RouteView {
       }
 
       case 'digest': {
-        view.classList.add('route-view--digest');
-        const card = new DailyDigestCard(view);
+        view.classList.add('route-view--discover');
+        const card = new DiscoverView(view, (id, ids) => {
+          lastArticleIds = ids;
+          navigate(`/articles/${encodeURIComponent(id)}`);
+        });
         await card.init();
         if (gen !== this.generation) {
           card.destroy();

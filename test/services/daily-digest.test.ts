@@ -56,7 +56,7 @@ describe('Daily Digest Service', () => {
 
     it('should return cached digest when one exists', async () => {
       await db
-        .prepare("INSERT INTO daily_digests (date, content, article_count, generated_at) VALUES ('2024-01-15', 'Test digest content', 5, '2024-01-15T10:00:00Z')")
+        .prepare(`INSERT INTO daily_digests (date, content, article_count, generated_at) VALUES ('v3:2024-01-15', 'Test digest content', 5, '2024-01-15T10:00:00Z')`)
         .run();
 
       const result = await getDailyDigest(db, '2024-01-15');
@@ -179,7 +179,7 @@ describe('Daily Digest Service', () => {
   describe('generateDigest', () => {
     it('should return cached digest if exists (cache check)', async () => {
       await db
-        .prepare("INSERT INTO daily_digests (date, content, article_count, generated_at) VALUES ('2024-01-15', 'Cached content', 3, '2024-01-15T08:00:00Z')")
+        .prepare(`INSERT INTO daily_digests (date, content, article_count, generated_at) VALUES ('v3:2024-01-15', 'Cached content', 3, '2024-01-15T08:00:00Z')`)
         .run();
 
       const result = await generateDigest(db, 'test-key', [], '2024-01-15');
@@ -194,19 +194,17 @@ describe('Daily Digest Service', () => {
       const result = await generateDigest(db, 'test-key', [], '2024-01-15');
 
       expect(result.date).toBe('2024-01-15');
-      expect(result.content).toBe('No new unread articles in the last 24 hours.');
+      expect(result.content).toBe('过去24小时暂无未读文章。');
       expect(result.articleCount).toBe(0);
       expect(result.generatedAt).toBeTruthy();
     });
 
-    it('should store empty digest in cache', async () => {
+    it('does not cache empty days so newly arriving articles remain eligible', async () => {
       await generateDigest(db, 'test-key', [], '2024-01-15');
 
       // Verify it was stored
       const cached = await getDailyDigest(db, '2024-01-15');
-      expect(cached).not.toBeNull();
-      expect(cached!.content).toBe('No new unread articles in the last 24 hours.');
-      expect(cached!.articleCount).toBe(0);
+      expect(cached).toBeNull();
     });
   });
 });

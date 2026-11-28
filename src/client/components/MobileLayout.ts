@@ -1,3 +1,4 @@
+import { bindMobileViewport } from '../services/mobile-viewport';
 /**
  * MobileLayout — single-pane layout for viewports < 1024px.
  * Displays one active view at a time with a fixed bottom navigation bar.
@@ -20,6 +21,7 @@ interface NavItem {
 
 export class MobileLayout {
   private element: HTMLElement;
+  private unbindViewport: (() => void) | null = null;
   private currentRoute: Route;
   private routeView: RouteView | null = null;
   private unsubscribeLang: (() => void) | null = null;
@@ -35,6 +37,7 @@ export class MobileLayout {
   constructor(currentRoute: Route) {
     this.currentRoute = currentRoute;
     this.element = this.create();
+    this.unbindViewport = bindMobileViewport(this.element);
     this.unsubscribeLang = onLanguageChange(() => this.renderNavBar());
     this.renderNavBar();
     const content = this.element.querySelector('#content');
@@ -63,6 +66,8 @@ export class MobileLayout {
    * Tear down the mounted route view and listeners.
    */
   destroy(): void {
+    this.unbindViewport?.();
+    this.unbindViewport = null;
     this.routeView?.destroy();
     this.routeView = null;
     this.unsubscribeLang?.();

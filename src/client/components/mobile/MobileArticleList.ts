@@ -97,6 +97,7 @@ export class MobileArticleList {
    * The "全部" button in the header switches to the full list.
    */
   private unreadOnly = true;
+  private columns = false;
   private loading = false;
   private hasMore = true;
   private offset = 0;
@@ -115,6 +116,7 @@ export class MobileArticleList {
 
   constructor(options: MobileArticleListOptions) {
     this.container = options.container;
+    try { this.columns = localStorage.getItem('cfrss.mobile_columns') === '2'; } catch { /* optional */ }
     this.feedId = options.feedId ?? null;
     this.categoryId = options.categoryId ?? null;
     this.onSelect = options.onSelect;
@@ -280,6 +282,19 @@ export class MobileArticleList {
     this.syncFilterButtons();
     controls.appendChild(btnGroup);
 
+    const layoutButton = document.createElement('button');
+    layoutButton.type = 'button';
+    layoutButton.textContent = this.columns ? '▤' : '▦';
+    layoutButton.setAttribute('aria-label', t('layout_toggle'));
+    layoutButton.setAttribute('aria-pressed', String(this.columns));
+    layoutButton.addEventListener('click', () => {
+      this.columns = !this.columns;
+      try { localStorage.setItem('cfrss.mobile_columns', this.columns ? '2' : '1'); } catch { /* optional */ }
+      layoutButton.setAttribute('aria-pressed', String(this.columns));
+      layoutButton.textContent = this.columns ? '▤' : '▦';
+      if (this.listEl) this.listEl.className = `mobile-articles__list${this.columns ? ' article-grid' : ''}`;
+    });
+    controls.appendChild(layoutButton);
     this.element.appendChild(controls);
 
     // Native select is keyboard/touch accessible and works on older E-Ink browsers.
@@ -333,7 +348,7 @@ export class MobileArticleList {
     this.scrollEl = scroll;
 
     this.listEl = document.createElement('div');
-    this.listEl.className = 'mobile-articles__list';
+    this.listEl.className = `mobile-articles__list${this.columns ? ' article-grid' : ''}`;
     scroll.appendChild(this.listEl);
 
     this.element.appendChild(scroll);
@@ -428,6 +443,15 @@ export class MobileArticleList {
       this.listEl.appendChild(loading);
     }
 
+    // A compact grid may fit without a scrollbar. Keep pagination reachable.
+    if (this.hasMore && !this.loading) {
+      const more = document.createElement('button');
+      more.type = 'button';
+      more.className = 'mobile-articles__more';
+      more.textContent = t('load_more');
+      more.addEventListener('click', () => void this.loadMore());
+      this.listEl.appendChild(more);
+    }
     if (this.scrollEl) this.scrollEl.scrollTop = scrollTop;
   }
 

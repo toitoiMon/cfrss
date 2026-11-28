@@ -446,4 +446,45 @@ describe('MobileArticleList', () => {
     list.destroy();
   });
 
+  it('switches columns without reloading data or changing filters, and remembers the choice locally', async () => {
+    const stored = new Map<string, string>();
+    Object.assign(localStorage, { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => stored.set(key, value) });
+    const { MobileArticleList } = await import('../../../src/client/components/mobile/MobileArticleList');
+    const { t } = await import('../../../src/client/services/i18n');
+    const list = new MobileArticleList({ container: new StubEl('div') as unknown as HTMLElement, feedId: 's1' });
+    await list.init();
+    const el = list.getElement() as unknown as StubEl;
+    const cards = el.find(e => e.className === 'mobile-articles__list')!;
+    const toggle = el.find(e => e.attrs['aria-label'] === t('layout_toggle'))!;
+    const before = fetchCalls.length, ids = list.getArticleIds();
+    expect(cards.className).not.toContain('article-grid');
+    toggle.dispatch('click'); expect(cards.className).toContain('article-grid');
+    expect(stored.get('cfrss.mobile_columns')).toBe('2'); expect(fetchCalls.length).toBe(before); expect(list.getArticleIds()).toEqual(ids);
+    expect(el.find(e => e.tagName === 'SELECT')?.value).toBe('feed:s1');
+    list.destroy();
+    const second = new MobileArticleList({ container: new StubEl('div') as unknown as HTMLElement }); await second.init();
+    expect((second.getElement() as unknown as StubEl).find(e => e.className.includes('article-grid'))).not.toBeNull(); second.destroy();
+  });
+
+  it('keeps paginated loading available in compact grids, preserving offset and loaded article order', async () => {
+    const originalFetch = globalThis.fetch;
+    const offsets: number[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (!path.startsWith('/api/articles?')) return originalFetch(input, init);
+      const offset = Number(new URL(path, 'https://example.com').searchParams.get('offset') ?? 0);
+      offsets.push(offset);
+      const size = offset === 0 ? 20 : 3;
+      return Response.json({ articles: Array.from({ length: size }, (_, i) => ({ ...ARTICLES[0], id: `page-${offset + i}` })), truncated: false });
+    }));
+    const { MobileArticleList } = await import('../../../src/client/components/mobile/MobileArticleList');
+    const list = new MobileArticleList({ container: new StubEl('div') as unknown as HTMLElement }); await list.init();
+    const el = list.getElement() as unknown as StubEl;
+    expect(list.getArticleIds()).toHaveLength(20);
+    el.find(e => e.className === 'mobile-articles__more')!.dispatch('click'); await settle();
+    expect(offsets).toEqual([0, 20]); expect(list.getArticleIds()).toHaveLength(23);
+    expect(list.getArticleIds()[20]).toBe('page-20'); expect(el.find(e => e.className === 'mobile-articles__more')).toBeNull();
+    list.destroy(); vi.unstubAllGlobals();
+  });
+
 });

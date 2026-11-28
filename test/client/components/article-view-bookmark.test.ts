@@ -13,6 +13,9 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
+// This suite isolates author/bookmark behavior; the sheet has its own lifecycle tests.
+vi.mock('../../../src/client/components/article/EudicSheet', () => ({ EudicSheet: class { destroy() {} } }));
+
 // --- Minimal DOM stub ---------------------------------------------------
 
 class StubEl {

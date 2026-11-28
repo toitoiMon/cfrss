@@ -1,374 +1,88 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { streamLLMResponse, transformSSEStream, createErrorStream, type LLMStreamConfig } from '../../src/services/llm-proxy';
-
-// Helper to read the full text from a ReadableStream
-async function readStreamAsText(stream: ReadableStream): Promise<string> {
-  const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  let result = '';
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    result += decoder.decode(value, { stream: true });
-  }
-
-  return result;
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { streamLLMResponse, transformSSEStream, completeLLM, createErrorStream, type LLMStreamConfig } from '../../src/services/llm-proxy';
+import { readSSE } from '../../src/utils/sse';
+import { readAIResponse } from '../../src/client/services/llm-response';
+const config: LLMStreamConfig = { baseUrl: 'https://llm.example/v1/', apiKey: 'offline-test', modelName: 'compatible-model', messages: [{ role: 'user', content: 'Hello' }] };
+function source(chunks: string[]): ReadableStream<Uint8Array> {
+  return new ReadableStream({ start(c) { for (const chunk of chunks) c.enqueue(new TextEncoder().encode(chunk)); c.close(); } });
 }
-
-// Helper to parse SSE events from raw text
-function parseSSEEvents(text: string): string[] {
-  return text
-    .split('\n\n')
-    .map((e) => e.trim())
-    .filter((e) => e.length > 0);
-}
-
-// Helper to create a mock SSE stream from OpenAI format chunks
-function createMockSSEStream(chunks: string[]): ReadableStream<Uint8Array> {
-  const encoder = new TextEncoder();
-  let index = 0;
-
-  return new ReadableStream({
-    pull(controller) {
-      if (index < chunks.length) {
-        controller.enqueue(encoder.encode(chunks[index]));
-        index++;
-      } else {
-        controller.close();
-      }
-    },
+const content = (s: string) => `data: ${JSON.stringify({ choices: [{ delta: { content: s } }] })}\n\n`;
+const finish = (reason = 'stop') => `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: reason }] })}\n\n`;
+const done = 'data: [DONE]\n\n';
+async function transform(chunks: string[]) { return new Response(transformSSEStream(source(chunks), new AbortController(), 1000)).text(); }
+afterEach(() => vi.unstubAllGlobals());
+describe('LLM completion protocol and resource controls', () => {
+  it('preserves content, explicit stop and DONE across byte/UTF-8/CRLF boundaries', async () => {
+    const encoded = new TextEncoder().encode(':comment\r\n\r\n' + content('été中文') + finish() + done);
+    const stream = new ReadableStream<Uint8Array>({ start(c) { for (const byte of encoded) c.enqueue(new Uint8Array([byte])); c.close(); } });
+    const result = await new Response(transformSSEStream(stream, new AbortController(), 1000)).text();
+    expect(result).toContain('été中文'); expect(result).toContain('"finish_reason":"stop"'); expect(result).toContain('[DONE]');
   });
-}
-
-describe('LLM Proxy - createErrorStream', () => {
-  it('should create a stream with a single error event', async () => {
-    const stream = createErrorStream('Something went wrong');
-    const text = await readStreamAsText(stream);
-    const events = parseSSEEvents(text);
-
-    expect(events).toHaveLength(1);
-    expect(events[0]).toBe('data: {"error":"Something went wrong"}');
+  it('handles multiline SSE data and a final frame without trailing newline', async () => {
+    const result: string[] = [];
+    for await (const event of readSSE(source(['data: one\r\ndata: two\r\n\r\ndata:last']))) result.push(event);
+    expect(result).toEqual(['one\ntwo', 'last']);
   });
-
-  it('should handle special characters in error message', async () => {
-    const stream = createErrorStream('Error: "timeout" at 30s');
-    const text = await readStreamAsText(stream);
-    const parsed = JSON.parse(text.replace('data: ', '').trim());
-
-    expect(parsed.error).toBe('Error: "timeout" at 30s');
+  it.each(['length', 'content_filter', 'tool_calls'])('rejects finish_reason=%s and never signals success', async reason => {
+    const result = await transform([content('partial'), finish(reason), done]);
+    expect(result).toContain(reason === 'length' ? 'LLM_OUTPUT_TRUNCATED' : 'LLM_FINISH_REJECTED'); expect(result).not.toContain('[DONE]');
   });
-});
-
-describe('LLM Proxy - transformSSEStream', () => {
-  it('should transform OpenAI SSE format to simplified format', async () => {
-    const mockChunks = [
-      'data: {"choices":[{"delta":{"content":"Hello"}}]}\n\n',
-      'data: {"choices":[{"delta":{"content":" world"}}]}\n\n',
-      'data: [DONE]\n\n',
-    ];
-
-    const source = createMockSSEStream(mockChunks);
-    const controller = new AbortController();
-    const transformed = transformSSEStream(source, controller, 30000);
-
-    const text = await readStreamAsText(transformed);
-    const events = parseSSEEvents(text);
-
-    expect(events).toHaveLength(3);
-    expect(events[0]).toBe('data: {"content":"Hello"}');
-    expect(events[1]).toBe('data: {"content":" world"}');
-    expect(events[2]).toBe('data: [DONE]');
+  it.each([[content('partial')], [content('partial'), done]])('rejects premature EOF / DONE without stop', async (...chunks) => {
+    const result = await transform(chunks); expect(result).toContain('LLM_CONNECTION_INTERRUPTED'); expect(result).not.toContain('[DONE]');
   });
-
-  it('should handle chunks split across multiple reads', async () => {
-    // Simulate a chunk being split mid-line
-    const mockChunks = [
-      'data: {"choices":[{"delta":{"con',
-      'tent":"split"}}]}\n\ndata: [DONE]\n\n',
-    ];
-
-    const source = createMockSSEStream(mockChunks);
-    const controller = new AbortController();
-    const transformed = transformSSEStream(source, controller, 30000);
-
-    const text = await readStreamAsText(transformed);
-    const events = parseSSEEvents(text);
-
-    expect(events).toHaveLength(2);
-    expect(events[0]).toBe('data: {"content":"split"}');
-    expect(events[1]).toBe('data: [DONE]');
+  it('accepts explicit stop at EOF, including an unterminated final SSE frame', async () => {
+    const result = await transform([content('complete'), finish().trimEnd()]); expect(result).toContain('[DONE]');
   });
-
-  it('should skip SSE comments and empty lines', async () => {
-    const mockChunks = [
-      ': this is a comment\n\n',
-      'data: {"choices":[{"delta":{"content":"text"}}]}\n\n',
-      '\n',
-      'data: [DONE]\n\n',
-    ];
-
-    const source = createMockSSEStream(mockChunks);
-    const controller = new AbortController();
-    const transformed = transformSSEStream(source, controller, 30000);
-
-    const text = await readStreamAsText(transformed);
-    const events = parseSSEEvents(text);
-
-    expect(events).toHaveLength(2);
-    expect(events[0]).toBe('data: {"content":"text"}');
-    expect(events[1]).toBe('data: [DONE]');
+  it('rejects malformed JSON and provider error messages without leaking their data', async () => {
+    expect(await transform(['data: {broken}\n\n', finish(), done])).toContain('LLM_PROTOCOL_ERROR');
+    const result = await transform(['data: {"error":{"message":"private-upstream-detail"}}\n\n']);
+    expect(result).toContain('LLM_PROVIDER_ERROR'); expect(result).not.toContain('private-upstream-detail');
   });
-
-  it('should skip delta events with no content', async () => {
-    const mockChunks = [
-      'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
-      'data: {"choices":[{"delta":{"content":"real content"}}]}\n\n',
-      'data: [DONE]\n\n',
-    ];
-
-    const source = createMockSSEStream(mockChunks);
-    const controller = new AbortController();
-    const transformed = transformSSEStream(source, controller, 30000);
-
-    const text = await readStreamAsText(transformed);
-    const events = parseSSEEvents(text);
-
-    expect(events).toHaveLength(2);
-    expect(events[0]).toBe('data: {"content":"real content"}');
-    expect(events[1]).toBe('data: [DONE]');
+  it('distinguishes a connection exception from completion and never leaks exception details', async () => {
+    const stream = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new TextEncoder().encode(content('partial'))); }, pull() { throw new Error('private-host-and-key'); } });
+    const result = await new Response(transformSSEStream(stream, new AbortController(), 1000)).text();
+    expect(result).toContain('LLM_CONNECTION_INTERRUPTED'); expect(result).not.toContain('private-host');
   });
-
-  it('should ignore malformed JSON in SSE data', async () => {
-    const mockChunks = [
-      'data: {not valid json}\n\n',
-      'data: {"choices":[{"delta":{"content":"good"}}]}\n\n',
-      'data: [DONE]\n\n',
-    ];
-
-    const source = createMockSSEStream(mockChunks);
-    const controller = new AbortController();
-    const transformed = transformSSEStream(source, controller, 30000);
-
-    const text = await readStreamAsText(transformed);
-    const events = parseSSEEvents(text);
-
-    expect(events).toHaveLength(2);
-    expect(events[0]).toBe('data: {"content":"good"}');
-    expect(events[1]).toBe('data: [DONE]');
+  it('times out an idle stream and closes it once', async () => {
+    const abort = new AbortController();
+    const result = await new Response(transformSSEStream(new ReadableStream(), abort, 10)).text();
+    expect(result).toContain('LLM_TIMEOUT'); expect(result).not.toContain('[DONE]'); expect(abort.signal.aborted).toBe(true);
   });
-
-  it('should emit [DONE] when source stream ends without [DONE] marker', async () => {
-    const mockChunks = [
-      'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n',
-    ];
-
-    const source = createMockSSEStream(mockChunks);
-    const controller = new AbortController();
-    const transformed = transformSSEStream(source, controller, 30000);
-
-    const text = await readStreamAsText(transformed);
-    const events = parseSSEEvents(text);
-
-    expect(events).toHaveLength(2);
-    expect(events[0]).toBe('data: {"content":"partial"}');
-    expect(events[1]).toBe('data: [DONE]');
+  it('cancels the upstream reader when the consumer leaves', async () => {
+    const cancel = vi.fn(); const abort = new AbortController();
+    const result = transformSSEStream(new ReadableStream({ cancel }), abort, 1000);
+    await result.cancel(); expect(abort.signal.aborted).toBe(true); expect(cancel).toHaveBeenCalled();
   });
-
-  it('should emit error event when source stream throws', async () => {
-    const source = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'));
-      },
-      pull() {
-        throw new Error('Network failure');
-      },
-    });
-
-    const controller = new AbortController();
-    const transformed = transformSSEStream(source, controller, 30000);
-
-    const text = await readStreamAsText(transformed);
-    const events = parseSSEEvents(text);
-
-    // Should have the initial content and then the error
-    expect(events.length).toBeGreaterThanOrEqual(1);
-    const lastEvent = events[events.length - 1];
-    expect(lastEvent).toContain('"error"');
+  it('sends compatible endpoint, explicit budget, manual redirect and standard bearer header', async () => {
+    const fetch = vi.fn().mockResolvedValue(Response.json({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] })); vi.stubGlobal('fetch', fetch);
+    expect(await completeLLM({ ...config, maxTokens: 700 })).toBe('ok');
+    const [url, init] = fetch.mock.calls[0]; const body = JSON.parse(init.body);
+    expect(url).toBe('https://llm.example/v1/chat/completions'); expect(init.redirect).toBe('manual');
+    expect(init.headers.Authorization).toBe('Bearer offline-test'); expect(body).toMatchObject({ stream: false, model: 'compatible-model', max_tokens: 700, messages: config.messages });
   });
-});
-
-describe('LLM Proxy - streamLLMResponse', () => {
-  const baseConfig: LLMStreamConfig = {
-    baseUrl: 'https://api.example.com',
-    apiKey: 'test-key-123',
-    modelName: 'gpt-4',
-    messages: [{ role: 'user', content: 'Hello' }],
-  };
-
-  beforeEach(() => {
-    vi.stubGlobal('fetch', vi.fn());
+  it.each([302, 401, 429, 500])('does not retry HTTP %s or forward upstream errors', async status => {
+    const fetch = vi.fn().mockResolvedValue(new Response('private detail', { status })); vi.stubGlobal('fetch', fetch);
+    const result = await new Response(await streamLLMResponse(config)).text();
+    expect(fetch).toHaveBeenCalledTimes(1); expect(result).toContain(status === 429 ? 'LLM_RATE_LIMITED' : `LLM_HTTP_${status}`); expect(result).not.toContain('private detail');
   });
-
-  afterEach(() => {
-    vi.restoreAllMocks();
+  it('does not automatically repeat an uncertain paid request', async () => {
+    const fetch = vi.fn().mockRejectedValue(new Error('private key')); vi.stubGlobal('fetch', fetch);
+    await expect(completeLLM(config)).rejects.toThrow('LLM_NETWORK_ERROR'); expect(fetch).toHaveBeenCalledTimes(1);
   });
-
-  it('should call the correct endpoint with stream: true', async () => {
-    const mockStream = createMockSSEStream(['data: [DONE]\n\n']);
-    const mockFetch = vi.fn().mockResolvedValue({
-      ok: true,
-      body: mockStream,
-    });
-    vi.stubGlobal('fetch', mockFetch);
-
-    await streamLLMResponse(baseConfig);
-
-    expect(mockFetch).toHaveBeenCalledTimes(1);
-    const [url, options] = mockFetch.mock.calls[0];
-    expect(url).toBe('https://api.example.com/chat/completions');
-    expect(options.method).toBe('POST');
-    expect(options.headers['Authorization']).toBe('Bearer test-key-123');
-    expect(options.headers['Content-Type']).toBe('application/json');
-
-    const body = JSON.parse(options.body);
-    expect(body.model).toBe('gpt-4');
-    expect(body.stream).toBe(true);
-    expect(body.messages).toEqual([{ role: 'user', content: 'Hello' }]);
+  it('handles missing bodies and connection timeout', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, status: 200, body: null }));
+    await expect(completeLLM(config)).rejects.toThrow('LLM_EMPTY_RESPONSE');
+    vi.stubGlobal('fetch', vi.fn().mockImplementation((_url, init) => new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(new Error('private'))))));
+    await expect(completeLLM({ ...config, timeoutMs: 10 })).rejects.toThrow('LLM_TIMEOUT');
   });
-
-  it('should include max_tokens when specified', async () => {
-    const mockStream = createMockSSEStream(['data: [DONE]\n\n']);
-    const mockFetch = vi.fn().mockResolvedValue({
-      ok: true,
-      body: mockStream,
-    });
-    vi.stubGlobal('fetch', mockFetch);
-
-    await streamLLMResponse({ ...baseConfig, maxTokens: 500 });
-
-    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(body.max_tokens).toBe(500);
+  it('client rejects error events, premature EOF and DONE without verified completion', async () => {
+    for (const text of ['data: {"content":"partial"}\n\n', 'data: [DONE]\n\n', 'data: {"error":"LLM_OUTPUT_TRUNCATED"}\n\n']) {
+      await expect(readAIResponse(new Response(text, { headers: { 'Content-Type': 'text/event-stream' } }), new AbortController().signal)).rejects.toThrow();
+    }
+    const stream = source(['data: {"content":"<p>ok</p>"}\n\ndata: {"finish_reason":"stop"}\n\ndata: [DONE]\n\n']);
+    expect(await readAIResponse(new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } }), new AbortController().signal)).toBe('<p>ok</p>');
   });
-
-  it('should strip trailing slash from baseUrl', async () => {
-    const mockStream = createMockSSEStream(['data: [DONE]\n\n']);
-    const mockFetch = vi.fn().mockResolvedValue({
-      ok: true,
-      body: mockStream,
-    });
-    vi.stubGlobal('fetch', mockFetch);
-
-    await streamLLMResponse({ ...baseConfig, baseUrl: 'https://api.example.com/' });
-
-    const [url] = mockFetch.mock.calls[0];
-    expect(url).toBe('https://api.example.com/chat/completions');
-  });
-
-  it('should return a transformed stream on success', async () => {
-    const mockChunks = [
-      'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n',
-      'data: [DONE]\n\n',
-    ];
-    const mockStream = createMockSSEStream(mockChunks);
-    const mockFetch = vi.fn().mockResolvedValue({
-      ok: true,
-      body: mockStream,
-    });
-    vi.stubGlobal('fetch', mockFetch);
-
-    const stream = await streamLLMResponse(baseConfig);
-    const text = await readStreamAsText(stream);
-    const events = parseSSEEvents(text);
-
-    expect(events).toContain('data: {"content":"Hi"}');
-    expect(events).toContain('data: [DONE]');
-  });
-
-  it('should retry up to 3 times on connection failure', async () => {
-    const mockFetch = vi.fn()
-      .mockRejectedValueOnce(new Error('Connection refused'))
-      .mockRejectedValueOnce(new Error('Connection refused'))
-      .mockResolvedValueOnce({
-        ok: true,
-        body: createMockSSEStream(['data: [DONE]\n\n']),
-      });
-    vi.stubGlobal('fetch', mockFetch);
-
-    const stream = await streamLLMResponse(baseConfig);
-    const text = await readStreamAsText(stream);
-
-    expect(mockFetch).toHaveBeenCalledTimes(3);
-    expect(text).toContain('[DONE]');
-  });
-
-  it('should return error stream when all retries are exhausted', async () => {
-    const mockFetch = vi.fn().mockRejectedValue(new Error('Connection refused'));
-    vi.stubGlobal('fetch', mockFetch);
-
-    const stream = await streamLLMResponse(baseConfig);
-    const text = await readStreamAsText(stream);
-    const events = parseSSEEvents(text);
-
-    expect(mockFetch).toHaveBeenCalledTimes(3);
-    expect(events).toHaveLength(1);
-    expect(events[0]).toContain('"error"');
-    expect(events[0]).toContain('Connection refused');
-  });
-
-  it('should return error stream on non-ok HTTP response after retries', async () => {
-    const mockFetch = vi.fn().mockResolvedValue({
-      ok: false,
-      status: 500,
-      statusText: 'Internal Server Error',
-    });
-    vi.stubGlobal('fetch', mockFetch);
-
-    const stream = await streamLLMResponse(baseConfig);
-    const text = await readStreamAsText(stream);
-    const events = parseSSEEvents(text);
-
-    expect(mockFetch).toHaveBeenCalledTimes(3);
-    expect(events).toHaveLength(1);
-    expect(events[0]).toContain('"error"');
-    expect(events[0]).toContain('Internal Server Error');
-  });
-
-  it('should return error stream when response has no body', async () => {
-    const mockFetch = vi.fn().mockResolvedValue({
-      ok: true,
-      body: null,
-    });
-    vi.stubGlobal('fetch', mockFetch);
-
-    const stream = await streamLLMResponse(baseConfig);
-    const text = await readStreamAsText(stream);
-    const events = parseSSEEvents(text);
-
-    expect(events).toHaveLength(1);
-    expect(events[0]).toContain('"error"');
-    expect(events[0]).toContain('no response body');
-  });
-
-  it('should use custom timeout when specified', async () => {
-    // Use a very short timeout to trigger AbortError
-    const mockFetch = vi.fn().mockImplementation((_url: string, options: { signal: AbortSignal }) => {
-      return new Promise((_, reject) => {
-        options.signal.addEventListener('abort', () => {
-          const error = new Error('The operation was aborted');
-          error.name = 'AbortError';
-          reject(error);
-        });
-      });
-    });
-    vi.stubGlobal('fetch', mockFetch);
-
-    const stream = await streamLLMResponse({ ...baseConfig, timeoutMs: 50 });
-    const text = await readStreamAsText(stream);
-    const events = parseSSEEvents(text);
-
-    expect(events).toHaveLength(1);
-    expect(events[0]).toContain('"error"');
-    expect(events[0]).toContain('timed out');
+  it('escapes error event JSON correctly', async () => {
+    const result = await new Response(createErrorStream('a "quoted" error')).text(); expect(JSON.parse(result.slice(6)).error).toBe('a "quoted" error');
   });
 });

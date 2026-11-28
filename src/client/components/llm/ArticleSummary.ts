@@ -1,3 +1,4 @@
+import { readAIResponse, aiErrorMessage } from '../../services/llm-response';
 /**
  * ArticleSummary — displays an LLM-generated article summary.
  * Calls POST /api/llm/summarize with the articleId.
@@ -24,6 +25,7 @@ export class ArticleSummary {
   private articleId: string;
   private state: SummaryState = 'idle';
   private content = '';
+  private errorMessage = '';
   private abortController: AbortController | null = null;
   private retryCount = 0;
   private readonly MAX_RETRIES = 3;
@@ -41,6 +43,7 @@ export class ArticleSummary {
     this.content = '';
     this.render();
 
+    this.abortController?.abort();
     this.abortController = new AbortController();
     const { signal } = this.abortController;
 
@@ -52,25 +55,15 @@ export class ArticleSummary {
         signal,
       });
 
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-
-      const contentType = response.headers.get('content-type') ?? '';
-
-      if (contentType.includes('text/event-stream')) {
-        // Streaming SSE response
-        await this.readStream(response, signal);
-      } else {
-        // Cached JSON response
-        // Cache-hit responses are { cached: true, content } — older docs said { result }
-        const data = await response.json() as { content?: string; result?: string };
-        this.content = data.content ?? data.result ?? '';
-        this.state = 'done';
-        this.render();
-      }
+      this.state = 'streaming';
+      const content = await readAIResponse(response, signal);
+      if (signal.aborted) return;
+      this.content = content;
+      this.state = 'done';
+      this.render();
     } catch (err: unknown) {
       if (signal.aborted) return;
+      this.errorMessage = aiErrorMessage(err);
       this.state = 'error';
       this.render();
     }
@@ -83,72 +76,6 @@ export class ArticleSummary {
     this.abortController?.abort();
     this.abortController = null;
     this.container.innerHTML = '';
-  }
-
-  /**
-   * Read an SSE stream and progressively display content.
-   */
-  private async readStream(response: Response, signal: AbortSignal): Promise<void> {
-    this.state = 'streaming';
-    this.render();
-
-    const reader = response.body?.getReader();
-    if (!reader) {
-      this.state = 'error';
-      this.render();
-      return;
-    }
-
-    const decoder = new TextDecoder();
-    let buffer = '';
-
-    try {
-      while (true) {
-        if (signal.aborted) {
-          reader.cancel();
-          return;
-        }
-
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-
-        // Parse SSE events from buffer
-        const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
-
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            const data = line.slice(6);
-            if (data === '[DONE]') {
-              this.state = 'done';
-              this.render();
-              return;
-            }
-            try {
-              const parsed = JSON.parse(data) as { content?: string };
-              if (parsed.content) {
-                this.content += parsed.content;
-                this.renderContent();
-              }
-            } catch {
-              // Non-JSON data line — treat as raw text chunk
-              this.content += data;
-              this.renderContent();
-            }
-          }
-        }
-      }
-
-      // Stream ended without [DONE] marker — still complete
-      this.state = 'done';
-      this.render();
-    } catch (err: unknown) {
-      if (signal.aborted) return;
-      this.state = 'error';
-      this.render();
-    }
   }
 
   /**
@@ -199,14 +126,14 @@ export class ArticleSummary {
     const existingContent = this.container.querySelector('.summary-content');
     if (existingContent) {
       // Update text without full re-render to preserve scroll position
-      existingContent.textContent = this.content;
+      existingContent.innerHTML = this.content;
       return;
     }
 
     this.container.innerHTML = `
       <div class="summary-wrapper">
         <div class="summary-header">
-          <strong>${this.escapeHtml(t('digest'))}</strong>
+          <strong>${this.escapeHtml(t('summary_label'))}</strong>
           ${this.state === 'streaming' ? '<span class="summary-streaming-indicator" aria-hidden="true">●</span>' : ''}
         </div>
         <div class="summary-content" aria-live="polite">${this.content}</div>
@@ -221,7 +148,7 @@ export class ArticleSummary {
     const canRetry = this.retryCount < this.MAX_RETRIES;
     this.container.innerHTML = `
       <div class="summary-error" role="alert">
-        <span>${this.escapeHtml(t('network_error'))}</span>
+        <span>${this.escapeHtml(this.errorMessage || t('network_error'))}</span>
         ${canRetry ? `
           <button class="summary-retry-btn" type="button" 
                   style="min-width:44px;min-height:44px;"

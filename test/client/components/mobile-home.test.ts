@@ -14,7 +14,7 @@ vi.mock('../../../src/client/components/digest/DailyDigestCard', () => ({
 }));
 import { RouteView } from '../../../src/client/components/route-view';
 
-beforeEach(() => { installTestDom(); mounted.lists = []; mounted.digests = 0; });
+beforeEach(() => { vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ articles: [] }))); installTestDom(); mounted.lists = []; mounted.digests = 0; });
 describe('mobile default route', () => {
   it('opens the article list on home without mounting or requesting AI digest', async () => {
     const view = new RouteView(new TestElement('main') as unknown as HTMLElement, { path: 'home', query: {}, params: {} });
@@ -31,10 +31,10 @@ describe('mobile default route', () => {
     expect(window.location.hash).toBe('#/articles/one?category=fr+%26+1');
     view.destroy();
   });
-  it('keeps digest available only on its explicit route', async () => {
+  it('defaults the discovery route to random reading without mounting AI digest', async () => {
     const view = new RouteView(new TestElement('main') as unknown as HTMLElement, { path: 'digest', query: {}, params: {} });
     await settleDom();
-    expect(mounted.digests).toBe(1);
+    expect(mounted.digests).toBe(0);
     expect(mounted.lists).toHaveLength(0);
     view.destroy();
   });

@@ -18,6 +18,8 @@ export function readingSelection(body: HTMLElement): ReadingSelection {
   };
 }
 
+const CATEGORY_STORAGE_KEY = 'cfrss.eudic_category.fr';
+
 export class EudicPanel {
   private element = document.createElement('section');
   private word = document.createElement('input');
@@ -25,6 +27,7 @@ export class EudicPanel {
   private category = document.createElement('select');
   private status = document.createElement('p');
   private results = document.createElement('div');
+  private browseResults = document.createElement('div');
   private buttons: HTMLButtonElement[] = [];
   private addButton: HTMLButtonElement;
   private nextButton: HTMLButtonElement;
@@ -35,11 +38,11 @@ export class EudicPanel {
   private page = 0;
   private canNext = false;
 
-  constructor(container: HTMLElement, selected: ReadingSelection) {
+  constructor(container: HTMLElement, selected: ReadingSelection, options: { showHeading?: boolean } = {}) {
     this.element.className = 'eudic-panel';
     const heading = document.createElement('h2');
     heading.textContent = t('eudic_title');
-    this.element.appendChild(heading);
+    if (options.showHeading !== false) this.element.appendChild(heading);
     const help = document.createElement('p');
     help.textContent = t('eudic_help');
     this.element.appendChild(help);
@@ -54,24 +57,29 @@ export class EudicPanel {
     this.field(t('eudic_category'), this.category);
     const actions = document.createElement('div');
     actions.className = 'eudic-panel__actions';
-    const button = (key: string, action: () => Promise<void>): HTMLButtonElement => {
+    const button = (key: string, action: () => Promise<void>, target = actions): HTMLButtonElement => {
       const el = document.createElement('button');
       el.type = 'button';
       el.className = 'action-btn';
       el.textContent = t(key);
       el.addEventListener('click', () => void this.run(action));
-      actions.appendChild(el);
+      target.appendChild(el);
       this.buttons.push(el);
       return el;
     };
     button('eudic_load_categories', async () => {
       const categories = await getEudicCategories();
       if (this.destroyed) return;
-      const previous = this.category.value;
+      const remembered = this.rememberedCategory();
+      const previous = this.category.value || remembered;
       this.category.innerHTML = '';
       this.category.appendChild(this.option('', t('eudic_choose_category')));
       for (const category of categories) this.category.appendChild(this.option(category.id, category.name));
       this.category.value = categories.some((c) => c.id === previous) ? previous : '';
+      if (remembered && !categories.some(c => c.id === remembered)) {
+        try { localStorage.removeItem(CATEGORY_STORAGE_KEY); } catch { /* Optional local preference. */ }
+      }
+      this.page = 0; this.canNext = false; this.results.innerHTML = ''; this.browseResults.innerHTML = '';
       this.status.textContent = categories.length ? t('eudic_categories_loaded') : t('eudic_no_categories');
     });
     button('eudic_find_word', async () => {
@@ -85,27 +93,48 @@ export class EudicPanel {
     this.addButton = button('eudic_add_word', async () => {
       const word = this.requireWord();
       if (!this.category.value || !this.context.value.trim()) throw new Error(t('eudic_fill_fields'));
-      const result = await addEudicWord({ word, categoryId: this.category.value, contextLine: this.context.value.trim() });
+      const categoryId = this.category.value;
+      const result = await addEudicWord({ word, categoryId, contextLine: this.context.value.trim() });
       if (this.destroyed) return;
+      if (result.status === 'added') this.rememberCategory(categoryId);
       this.status.textContent = t(result.status === 'duplicate' ? 'eudic_existing' : 'eudic_added');
       this.showWords(result.word ? [result.word] : []);
     });
-    button('eudic_list_words', async () => { this.page = 0; await this.loadWords(); });
+    const advanced = document.createElement('details');
+    advanced.className = 'eudic-panel__advanced';
+    const advancedTitle = document.createElement('summary'); advancedTitle.textContent = t('eudic_browse_options');
+    const advancedActions = document.createElement('div'); advancedActions.className = 'eudic-panel__actions';
+    advanced.appendChild(advancedTitle); advanced.appendChild(advancedActions); advanced.appendChild(this.browseResults);
+    button('eudic_list_words', async () => { this.page = 0; await this.loadWords(); }, advancedActions);
     this.nextButton = button('eudic_next_page', async () => {
       this.page++;
       try { await this.loadWords(); } catch (error) { this.page--; throw error; }
-    });
+    }, advancedActions);
     this.nextButton.disabled = true;
-    this.category.addEventListener('change', () => { this.page = 0; this.canNext = false; this.nextButton.disabled = true; this.results.innerHTML = ''; });
+    this.category.addEventListener('change', () => { this.page = 0; this.canNext = false; this.nextButton.disabled = true; this.results.innerHTML = ''; this.browseResults.innerHTML = ''; });
     this.element.appendChild(actions);
     this.status.setAttribute('role', 'status');
     this.element.appendChild(this.status);
     this.results.className = 'eudic-panel__results';
     this.element.appendChild(this.results);
+    this.element.appendChild(advanced);
     container.appendChild(this.element);
-    // No fetch, polling, timers or persistence on construction.
+    // No fetch, polling or writes to storage on construction.
   }
 
+  applyReadingSelection(selected: ReadingSelection): boolean {
+    if (this.destroyed || this.busy || this.uncertain || !selected.word) return false;
+    this.word.value = selected.word; this.context.value = selected.contextLine;
+    this.results.innerHTML = ''; this.status.textContent = '';
+    return true;
+  }
+  private rememberedCategory(): string {
+    try { const id = localStorage.getItem(CATEGORY_STORAGE_KEY) ?? ''; return id.length <= 128 ? id : ''; }
+    catch { return ''; }
+  }
+  private rememberCategory(id: string): void {
+    try { localStorage.setItem(CATEGORY_STORAGE_KEY, id); } catch { /* Storage may be unavailable in private browsing. */ }
+  }
   destroy(): void { this.destroyed = true; this.element.remove(); }
   private option(value: string, text: string): HTMLOptionElement {
     const option = document.createElement('option');
@@ -129,17 +158,18 @@ export class EudicPanel {
     if (!this.category.value) throw new Error(t('eudic_fill_fields'));
     const words = await getEudicWords(this.category.value, this.page);
     if (this.destroyed) return;
-    this.showWords(words);
+    this.rememberCategory(this.category.value);
+    this.showWords(words, this.browseResults);
     this.canNext = words.length === 20 && this.page < 50;
     this.status.textContent = words.length ? `${t('eudic_page')} ${this.page + 1}` : t('eudic_no_words');
   }
-  private showWords(words: EudicWord[]): void {
-    this.results.innerHTML = '';
+  private showWords(words: EudicWord[], target = this.results): void {
+    target.innerHTML = '';
     for (const word of words) {
       const row = document.createElement('p');
       // Upstream definitions/context can contain HTML. Always display as text.
       row.textContent = [word.word, word.exp, word.context_line].filter(Boolean).join('\n');
-      this.results.appendChild(row);
+      target.appendChild(row);
     }
   }
   private async run(action: () => Promise<void>): Promise<void> {

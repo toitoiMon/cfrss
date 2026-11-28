@@ -1,3 +1,4 @@
+import { readBoundedText } from '../utils/bounded-body';
 /**
  * GitHub Content Store service.
  * Stores and retrieves article content via GitHub REST API.
@@ -184,18 +185,23 @@ export async function storeArticle(config: GitHubConfig, article: ArticleStorage
  * Retrieves article content from GitHub by its storage path.
  * Returns null if the file does not exist.
  */
-export async function getArticleContent(config: GitHubConfig, path: string): Promise<ArticleContent | null> {
+export async function getArticleContent(config: GitHubConfig, path: string, options?: { maxResponseBytes: number; signal?: AbortSignal }): Promise<ArticleContent | null> {
   const url = `https://api.github.com/repos/${config.repoOwner}/${config.repoName}/contents/${path}?ref=${config.branch}`;
 
   const response = await fetchWithRetry(url, {
     method: 'GET',
     headers: buildHeaders(config.token),
+    ...(options?.signal ? { signal: options.signal } : {}),
   });
 
   if (response.status === 404) {
     return null;
   }
 
+  if (!response.ok && options) {
+    await response.body?.cancel();
+    throw upstreamError('Article archive unavailable');
+  }
   if (!response.ok) {
     const errorBody = await response.text();
     throw upstreamError(
@@ -204,7 +210,9 @@ export async function getArticleContent(config: GitHubConfig, path: string): Pro
     );
   }
 
-  const data = (await response.json()) as { content?: string; encoding?: string };
+  // AI callers opt into a bounded read; ordinary archive/read behavior is unchanged.
+  const data = (options ? JSON.parse(await readBoundedText(response, options.maxResponseBytes, options.signal))
+    : await response.json()) as { content?: string; encoding?: string };
 
   if (!data.content) {
     return null;

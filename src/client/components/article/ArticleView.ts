@@ -31,7 +31,7 @@ import { getCurrentArticleId, setCurrentArticleId } from '../../state.js';
 import { hideDuplicateLeadingTitle } from '../../services/article-title.js';
 import { filterFromRoute, filterQuery } from '../../services/article-filter.js';
 import { getCurrentRoute } from '../../router.js';
-import { EudicPanel, readingSelection, type ReadingSelection } from './EudicPanel.js';
+import { EudicSheet } from './EudicSheet.js';
 
 /**
  * Bookmark icon — an inline SVG so the saved state can be expressed by
@@ -71,9 +71,8 @@ export class ArticleView {
   private bookmarked = false;
   private bookmarkBtn: HTMLButtonElement | null = null;
   private bookmarkBusy = false;
-  private eudicPanel: EudicPanel | null = null;
-  private eudicHost: HTMLElement | null = null;
-  private selectedText: ReadingSelection = { word: '', contextLine: '' };
+  private eudicSheet: EudicSheet | null = null;
+  private destroyed = false;
 
   constructor(options: ArticleViewOptions) {
     this.container = options.container;
@@ -85,10 +84,12 @@ export class ArticleView {
    * Initialize the article view — fetch and render the article, mark as read.
    */
   async init(): Promise<void> {
+    if (this.destroyed) return;
     this.renderLoading();
 
     try {
       this.article = await getArticleDetail(this.articleId);
+      if (this.destroyed) return;
       this.renderArticle();
       this.setupSwipeNavigation();
 
@@ -107,7 +108,7 @@ export class ArticleView {
         // Silent failure — the button stays in its default unbookmarked state
       });
     } catch (err) {
-      this.renderError(t('load_article_failed'));
+      if (!this.destroyed) this.renderError(t('load_article_failed'));
     }
   }
 
@@ -115,8 +116,9 @@ export class ArticleView {
    * Clean up event listeners and gesture detectors.
    */
   destroy(): void {
-    this.eudicPanel?.destroy();
-    this.eudicPanel = null;
+    this.destroyed = true;
+    this.eudicSheet?.destroy();
+    this.eudicSheet = null;
     this.teardownLlmPanels();
     // Read-aloud is owned by the global player and keeps running across
     // navigation — only this view's subscription goes away.
@@ -153,8 +155,9 @@ export class ArticleView {
    * Render the full article content.
    */
   private renderArticle(): void {
-    if (!this.article) return;
+    if (!this.article || this.destroyed) return;
 
+    this.eudicSheet?.destroy();
     this.teardownLlmPanels();
     this.container.innerHTML = '';
 
@@ -180,7 +183,6 @@ export class ArticleView {
     const actions = document.createElement('div');
     actions.className = 'article-view-actions';
     actions.innerHTML = `
-      <button class="action-btn action-eudic" type="button" aria-expanded="false">${t('eudic_title')}</button>
       <button class="action-btn action-summarize" type="button" aria-label="${t('summarize')}">
         <span class="action-btn__icon" aria-hidden="true">✦</span>${t('summarize')}
       </button>
@@ -209,8 +211,6 @@ export class ArticleView {
     body.innerHTML = this.article.htmlContent || this.article.summary || '';
     hideDuplicateLeadingTitle(body, this.article.title);
     this.bodyEl = body;
-    this.eudicHost = document.createElement('div');
-    this.eudicHost.className = 'article-view-eudic';
 
     // Source link
     const sourceLink = document.createElement('footer');
@@ -231,13 +231,13 @@ export class ArticleView {
 
     view.appendChild(header);
     view.appendChild(actions);
-    view.appendChild(this.eudicHost);
     view.appendChild(this.llmHost);
     view.appendChild(body);
     view.appendChild(sourceLink);
     view.appendChild(boundaryMsg);
 
     this.container.appendChild(view);
+    this.eudicSheet = new EudicSheet(view);
 
     // Wire action button events
     this.bindActionButtons(actions);
@@ -298,21 +298,6 @@ export class ArticleView {
     const readAloudBtn = actions.querySelector<HTMLButtonElement>('.action-read-aloud');
 
     summarizeBtn?.addEventListener('click', () => this.toggleSummary());
-    const eudicBtn = actions.querySelector('.action-eudic') as HTMLButtonElement | null;
-    eudicBtn?.addEventListener('pointerdown', () => {
-      if (this.bodyEl) this.selectedText = readingSelection(this.bodyEl);
-    });
-    eudicBtn?.addEventListener('click', () => {
-      if (!this.eudicHost || !this.bodyEl) return;
-      if (this.eudicPanel) {
-        this.eudicPanel.destroy();
-        this.eudicPanel = null;
-      } else {
-        const current = readingSelection(this.bodyEl);
-        this.eudicPanel = new EudicPanel(this.eudicHost, current.word ? current : this.selectedText);
-      }
-      eudicBtn.setAttribute('aria-expanded', String(!!this.eudicPanel));
-    });
     translateBtn?.addEventListener('click', () => this.toggleTranslation());
     readAloudBtn?.addEventListener('click', () => this.openListen());
 

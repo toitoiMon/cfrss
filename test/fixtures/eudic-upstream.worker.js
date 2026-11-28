@@ -1,8 +1,28 @@
 // Local workerd sidecar, never deployed. It has no network calls or real keys.
 let calls = [];
+let llmCalls = [];
 export default {
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.hostname === 'runtime-fixture-control.example' && url.pathname.startsWith('/llm/')) {
+      if (url.pathname === '/llm/reset') llmCalls = [];
+      return Response.json({ calls: llmCalls });
+    }
+    if (url.hostname === 'llm-runtime.example' && request.headers.get('Authorization') === 'Bearer offline-test-runtime-llm') {
+      llmCalls.push({ path: url.pathname, method: request.method });
+      if (url.pathname.startsWith('/redirect/')) return new Response(null, { status: 302, headers: { Location: 'https://redirect-target.example/no-llm-forward' } });
+      const body = await request.json();
+      if (typeof body.stream !== 'boolean' || !Number.isInteger(body.max_tokens) || body.max_tokens <= 256) return new Response(null, { status: 400 });
+      if (!body.stream) {
+        const text = JSON.stringify({ choices: [{ message: { content: '完整 été 中文' }, finish_reason: url.pathname.startsWith('/length/') ? 'length' : 'stop' }] });
+        if (url.pathname.startsWith('/disconnect/')) return new Response(text.slice(0, -5));
+        return new Response(text, { headers: { 'Content-Type': 'application/json' } });
+      }
+      const content = `data: ${JSON.stringify({ choices: [{ delta: { content: '完整 été 中文' } }] })}\n\n`;
+      const finish = `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: url.pathname.startsWith('/length/') ? 'length' : 'stop' }] })}\n\n`;
+      const text = url.pathname.startsWith('/disconnect/') ? content : content + finish + 'data: [DONE]\n\n';
+      return new Response(new ReadableStream({ start(c) { for (const byte of new TextEncoder().encode(text)) c.enqueue(new Uint8Array([byte])); c.close(); } }), { headers: { 'Content-Type': 'text/event-stream' } });
+    }
     if (url.hostname === 'runtime-fixture-control.example') {
       if (url.pathname === '/reset') calls = [];
       return Response.json({ calls });

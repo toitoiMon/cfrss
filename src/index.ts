@@ -1,3 +1,4 @@
+import { handleDiscover } from './handlers/discover';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import type { Env } from './types';
@@ -87,6 +88,8 @@ app.delete('/api/categories/:id', handleDeleteCategory);
 // --- OPML Import/Export ---
 app.post('/api/opml/import', handleImportOPML);
 app.get('/api/opml/export', handleExportOPML);
+
+app.post('/api/discover', handleDiscover);
 
 // --- Articles ---
 app.get('/api/articles', handleListArticles);
