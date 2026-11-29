@@ -4,11 +4,14 @@
  * An auth gate runs first: the Worker requires a Bearer token on every API call.
  */
 
+import { filterFromRoute } from './services/article-filter';
+import { getCurrentRoute } from './router';
 import { initRouter } from './router.js';
 import { AppShell } from './components/AppShell.js';
-import { LoginGate, getStoredToken, clearStoredToken, verifyToken } from './components/LoginGate.js';
+import { LoginGate, getStoredToken, clearStoredToken } from './components/LoginGate.js';
 import { installListenPlayer } from './components/player/ListenPlayer.js';
-import { installFetchAuth } from './services/api.js';
+import { openReaderSession } from './services/reader-cache';
+import { getArticles, getSubscriptions, getCategories, setAuthToken, installFetchAuth } from './services/api.js';
 import { initPWA } from './services/pwa.js';
 import { initTheme } from './services/theme.js';
 import { initI18n, loadLanguageFromServer } from './services/i18n.js';
@@ -24,7 +27,7 @@ async function startApp(appEl: HTMLElement): Promise<void> {
   // stored in Config_Store BEFORE the first render so no mixed-language
   // first paint occurs.
   initI18n();
-  await loadLanguageFromServer();
+  void loadLanguageFromServer();
 
   initRouter();
 
@@ -56,7 +59,7 @@ function showLogin(appEl: HTMLElement): void {
   appEl.innerHTML = '';
   const gate = new LoginGate(appEl, () => {
     gate.destroy();
-    void startApp(appEl);
+    void openReaderSession().then(() => startApp(appEl));
   });
   gate.init();
 }
@@ -76,19 +79,24 @@ function bootstrap(): void {
 
   const saved = getStoredToken();
   if (saved) {
-    // Re-validate the stored token; drop it if it has been revoked
-    void verifyToken(saved).then(async (ok) => {
-      if (ok) {
-        await startApp(appEl);
-      } else {
-        clearStoredToken();
-        showLogin(appEl);
-      }
-    });
+    // Existing credentials are used by the server as before; local reading
+    // does not wait for a remote authentication probe. Explicit 401 revokes it.
+    setAuthToken(saved);
+    void openReaderSession().then(() => startApp(appEl));
   } else {
     showLogin(appEl);
   }
 }
+
+window.addEventListener('online', () => {
+  if(!getStoredToken())return;
+  const filter=filterFromRoute(getCurrentRoute());
+  void Promise.allSettled([getSubscriptions(true),getCategories(true),getArticles({subscriptionId:filter.feedId??undefined,categoryId:filter.categoryId??undefined,limit:20,offset:0},true)]);
+});
+window.addEventListener('reader-auth-revoked', async () => { await clearStoredToken(); window.location.reload(); });
+window.addEventListener('storage', event => {
+  if (event.key === 'cfrss_auth_token') window.location.reload();
+});
 
 // Boot when DOM is ready
 if (document.readyState === 'loading') {

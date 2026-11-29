@@ -146,7 +146,7 @@ export class PasswordPanel {
       await changePassword(current, next);
 
       // Keep the session alive with the new credential
-      storeToken(next);
+      await storeToken(next);
       this.clearInputs();
       this.hasCustomPassword = true;
       this.showMessage(t('password_success'), 'success');

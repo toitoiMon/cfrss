@@ -3891,3 +3891,20 @@ select.tts-config-panel__select:disabled {
 @media (max-width: 1023px) {
   .eudic-sheet-entry { bottom: calc(72px + env(safe-area-inset-bottom, 0px)); }
 }
+
+/* Phase 4: compact reading controls and inline Chinese paragraphs. */
+[hidden] { display: none !important; }
+.mobile-articles__controls > button { min-height:44px; min-width:64px; padding:6px 12px; border:1px solid var(--color-border); border-radius:8px; background:var(--color-surface); color:inherit; }
+.mobile-articles__controls > button[aria-pressed="true"] { font-weight:700; border-color:currentColor; }
+.mobile-articles__title-actions button { min-width:44px; min-height:44px; }
+.reading-translation { color:var(--color-text-secondary); border-left:2px solid currentColor; padding-left:0.7em; margin:0.6em 0 1.2em; white-space:pre-wrap; }
+.eudic-sheet__dialog { max-height: min(45dvh, calc(var(--mobile-viewport-height, 100dvh) * .45)); overflow-y:auto; overscroll-behavior:contain; }
+.eudic-panel--compact { gap:6px; padding:8px 0; }
+.eudic-panel--compact > p, .eudic-panel--compact > blockquote { margin:4px 0; font-size:14px; line-height:1.45; }
+.eudic-panel--compact > blockquote { max-height:4.5em; overflow-y:auto; padding-left:8px; border-left:2px solid currentColor; }
+.eudic-panel__meaning { white-space:pre-line; }
+.eudic-panel__more summary { min-height:44px; cursor:pointer; padding:10px 0; }
+.eudic-panel__more label { display:grid; gap:4px; margin:8px 0; }
+.eudic-panel__more input, .eudic-panel__more textarea, .eudic-panel__more select { max-width:100%; font-size:16px; }
+@supports not (height:100dvh) { .eudic-sheet__dialog { max-height:calc(var(--mobile-viewport-height, 100vh) * .45); } }
+.eudic-sheet__header { position:sticky; top:0; z-index:1; background:var(--color-surface); }

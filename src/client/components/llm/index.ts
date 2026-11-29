@@ -6,4 +6,5 @@ export { ArticleSummary } from './ArticleSummary.js';
 export type { ArticleSummaryOptions } from './ArticleSummary.js';
 
 export { ArticleTranslation } from './ArticleTranslation.js';
-export type { ArticleTranslationOptions, TranslationDisplayMode } from './ArticleTranslation.js';
+export type { ArticleTranslationOptions } from './ArticleTranslation.js';
+export type { TranslationDisplayMode } from './LegacyArticleTranslation.js';

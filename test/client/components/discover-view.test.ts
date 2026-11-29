@@ -6,7 +6,7 @@ import { setLanguage } from '../../../src/client/services/i18n';
 beforeEach(() => { installTestDom(); setLanguage('zh'); });
 afterEach(() => vi.unstubAllGlobals());
 async function settle() { await settleDom(); await new Promise(r => setTimeout(r, 0)); await settleDom(); }
-it('defaults to random reading, remembers session exclusions, only generates digest after a click', async () => {
+it('defaults to random reading, remembers session exclusions, keeps briefing hidden and never generates it', async () => {
   let batch = 0;
   const fetch = vi.fn(async (path: string) => path === '/api/discover' ? Response.json({ articles: [{ id: `discovery-${batch++}`, title: '真实标题', feedTitle: '来源', isRead: false }] })
     : path === '/api/llm/digest' ? Response.json({ digest: null })
@@ -17,10 +17,8 @@ it('defaults to random reading, remembers session exclusions, only generates dig
   expect(fetch.mock.calls.map(c => c[0])).toEqual(['/api/discover']);
   root.all().find(el => el.textContent === '换一批')!.fire('click'); await settle();
   const options = (fetch.mock.calls[1] as unknown as [string, RequestInit])[1]; expect(JSON.parse(options.body as string).exclude).toContain('discovery-0');
-  root.all().find(el => el.tagName === 'BUTTON' && el.textContent === '每日简报')!.fire('click'); await settle();
-  expect(fetch.mock.calls.some(c => c[0] === '/api/llm/digest/generate')).toBe(false);
-  root.all().find(el => el.tagName === 'BUTTON' && el.textContent === '生成每日简报')!.fire('click'); await settle();
-  expect(fetch.mock.calls.filter(c => c[0] === '/api/llm/digest/generate')).toHaveLength(1); view.destroy();
+  expect(root.all().some(el => el.tagName === 'BUTTON' && el.textContent === '每日简报')).toBe(false);
+  expect(fetch.mock.calls.some(c => c[0] === '/api/llm/digest/generate')).toBe(false); view.destroy();
 });
 it('reads valid cached digest without generating, and cache/network failure never auto-generates', async () => {
   for (const fail of [false, true]) {

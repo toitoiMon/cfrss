@@ -1,3 +1,4 @@
+import { filterFromRoute, filterQuery } from '../services/article-filter';
 import { bindMobileViewport } from '../services/mobile-viewport';
 /**
  * MobileLayout — single-pane layout for viewports < 1024px.
@@ -23,6 +24,7 @@ export class MobileLayout {
   private element: HTMLElement;
   private unbindViewport: (() => void) | null = null;
   private currentRoute: Route;
+  private articleListHref = '#/articles';
   private routeView: RouteView | null = null;
   private unsubscribeLang: (() => void) | null = null;
 
@@ -36,6 +38,7 @@ export class MobileLayout {
 
   constructor(currentRoute: Route) {
     this.currentRoute = currentRoute;
+    if (['home','articles','article-detail'].includes(currentRoute.path)) this.articleListHref='#/articles'+filterQuery(filterFromRoute(currentRoute));
     this.element = this.create();
     this.unbindViewport = bindMobileViewport(this.element);
     this.unsubscribeLang = onLanguageChange(() => this.renderNavBar());
@@ -58,6 +61,7 @@ export class MobileLayout {
    */
   updateRoute(route: Route): void {
     this.currentRoute = route;
+    if (['home','articles'].includes(route.path) || route.path==='article-detail' && (filterFromRoute(route).feedId || filterFromRoute(route).categoryId)) this.articleListHref='#/articles'+filterQuery(filterFromRoute(route));
     this.routeView?.update(route);
     this.renderNavBar();
   }
@@ -108,7 +112,7 @@ export class MobileLayout {
     navBar.innerHTML = MobileLayout.NAV_ITEMS.map((item) => {
       const active = this.isNavItemActive(item.route) ? ' active' : '';
       const label = t(item.labelKey);
-      return `<a href="${item.href}" class="nav-item${active}" aria-label="${label}">
+      return `<a href="${item.route === 'articles' ? this.articleListHref : item.href}" class="nav-item${active}" aria-label="${label}">
         <span class="nav-item__icon" aria-hidden="true">${item.icon}</span>
         <span class="nav-item__label">${label}</span>
       </a>`;

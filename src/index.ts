@@ -1,3 +1,4 @@
+import { handleTranslation } from './handlers/translation';
 import { handleDiscover } from './handlers/discover';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
@@ -58,6 +59,7 @@ app.onError(errorHandler);
 // cross-origin callers.
 app.use('*', cors({ allowHeaders: ['Content-Type', 'Authorization', 'X-Device-Id'] }));
 app.use('*', cpuMonitorMiddleware());
+app.use('/api/*', async (c, next) => { c.header('Cache-Control','no-store'); await next(); c.header('Cache-Control','no-store'); });
 app.use('*', authMiddleware());
 // Resolve X-Device-Id into c.get('deviceId') for per-device settings
 app.use('*', deviceMiddleware());
@@ -106,6 +108,7 @@ app.delete('/api/articles/:id/bookmark', handleRemoveBookmark);
 // --- LLM Features ---
 app.post('/api/llm/summarize', handleSummarizeArticle);
 app.post('/api/llm/translate', handleTranslateArticle);
+app.post('/api/translation', handleTranslation);
 app.get('/api/llm/digest', handleGetDailyDigest);
 app.post('/api/llm/digest/generate', handleGenerateDailyDigest);
 

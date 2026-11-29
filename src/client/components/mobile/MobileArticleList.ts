@@ -1,3 +1,5 @@
+import { readerPersistenceState, onReaderReset, readerValues, recentArticleIds } from '../../services/reader-cache';
+import { articlePageKey, readerDataState } from '../../services/api';
 /**
  * MobileArticleList — Folo-style article list for the mobile single-pane layout.
  *
@@ -18,7 +20,7 @@
 
 import { navigate } from '../../router.js';
 import { filterSelectionRoute } from '../../services/article-filter.js';
-import { getArticles, getSubscriptions, getCategories, refreshFeeds, refreshFeedback, setTheme } from '../../services/api.js';
+import { ApiError, getArticles, getSubscriptions, getCategories, refreshFeeds, refreshFeedback, setTheme } from '../../services/api.js';
 import { t, onLanguageChange } from '../../services/i18n.js';
 import { applyTheme, getCurrentTheme, THEMES } from '../../services/theme.js';
 import {
@@ -33,6 +35,11 @@ import {
 import type { Article, Subscription, Category } from '../../../types/index.js';
 
 const PAGE_SIZE = 20;
+interface ListSnapshot { articles: MobileArticle[]; offset: number; hasMore: boolean; top: number; mode: 'unread' | 'all' | 'recent'; time: number }
+const snapshots = new Map<string, ListSnapshot>();
+let selectedMode: 'unread' | 'all' | 'recent' = 'unread';
+onReaderReset(() => { snapshots.clear(); selectedMode = 'unread'; });
+
 
 interface MobileArticle extends Article {
   excerpt: string;
@@ -87,6 +94,7 @@ export class MobileArticleList {
   private container: HTMLElement;
   private element: HTMLElement;
   private refreshMessage = '';
+  private refreshButton: HTMLButtonElement | null = null;
   private refreshStatusEl: HTMLElement | null = null;
   private articles: MobileArticle[] = [];
   private feeds: Subscription[] = [];
@@ -96,7 +104,12 @@ export class MobileArticleList {
    * read yet, so opening on "everything" buries the new items among old ones.
    * The "全部" button in the header switches to the full list.
    */
-  private unreadOnly = true;
+  private unreadOnly = selectedMode === 'unread';
+  private recent = selectedMode === 'recent';
+  private error = '';
+  private refreshing = false;
+  private loaded = false;
+  private requestGeneration = 0;
   private columns = false;
   private loading = false;
   private hasMore = true;
@@ -130,22 +143,30 @@ export class MobileArticleList {
     return this.element;
   }
 
+  private snapshotKey(): string { return JSON.stringify([this.feedId, this.categoryId]); }
   async init(): Promise<void> {
-    this.render();
-    try {
-      const [subs, cats] = await Promise.all([getSubscriptions(), getCategories()]);
-      this.feeds = subs;
-      this.categories = cats;
-    } catch {
-      this.metadataError = true;
+    const saved = snapshots.get(this.snapshotKey());
+    if (saved) {
+      this.articles = saved.articles; this.offset = saved.offset; this.hasMore = saved.hasMore;
+      this.unreadOnly = saved.mode === 'unread'; this.recent = saved.mode === 'recent'; this.loaded = true;
     }
-    if (this.destroyed) return;
-    this.render();
-    await this.loadMore();
+    this.loading = !saved; this.render(); this.loading = false;
+    if (saved && this.scrollEl) this.scrollEl.scrollTop = saved.top;
+    // Metadata and the first page are independent; neither blocks the other.
+    const metadata = Promise.all([getSubscriptions(), getCategories()]).then(([subs,cats]) => {
+      if (this.destroyed) return;
+      this.feeds = subs; this.categories = cats;
+      this.articles = this.articles.map(a => ({ ...a, feedTitle: this.feedTitleOf(a.subscriptionId), feedUrl: this.feedUrlOf(a.subscriptionId) }));
+      const top = this.scrollEl?.scrollTop ?? saved?.top ?? 0; this.render(); if (this.scrollEl) this.scrollEl.scrollTop = top;
+    }).catch(() => { this.metadataError = true; if (!this.destroyed) this.renderList(); });
+    await Promise.all([metadata, saved ? Promise.resolve() : this.loadMore()]);
   }
 
   destroy(): void {
+    if(this.loaded) snapshots.set(this.snapshotKey(), { articles: this.articles, offset: this.offset, hasMore: this.hasMore, top: this.scrollEl?.scrollTop ?? 0, mode: this.recent ? 'recent' : this.unreadOnly ? 'unread' : 'all', time: Date.now() });
+    while (snapshots.size > 8) snapshots.delete(snapshots.keys().next().value!);
     this.destroyed = true;
+    this.requestGeneration++;
     this.unsubLang?.();
     this.unsubLang = null;
     this.scrollEl?.removeEventListener('scroll', this.handleScroll);
@@ -173,35 +194,37 @@ export class MobileArticleList {
     return t('articles');
   }
 
-  private async loadMore(): Promise<void> {
-    if (this.loading || !this.hasMore) return;
-    this.loading = true;
-
+  private async loadMore(replace = false, force = false): Promise<void> {
+    if (this.loading || (!this.hasMore && !replace)) return;
+    this.loading = true; this.error = ''; const generation = ++this.requestGeneration;
+    this.renderList();
+    const offset = replace ? 0 : this.offset;
     try {
-      const data = await getArticles({
-        subscriptionId: this.feedId ?? undefined,
-        categoryId: this.categoryId ?? undefined,
-        unread: this.unreadOnly || undefined,
-        limit: PAGE_SIZE,
-        offset: this.offset,
-      });
-      if (this.destroyed) return;
-      for (const a of data.articles) {
-        this.articles.push({
-          ...a,
-          excerpt: stripHtml(a.summary || '').slice(0, 140),
-          thumbnail: firstImage(a.summary || ''),
-          feedTitle: this.feedTitleOf(a.subscriptionId),
-          feedUrl: this.feedUrlOf(a.subscriptionId),
-        });
+      let rows: Article[], hasMore = false;
+      if (this.recent) {
+        const ids = await recentArticleIds(); const records = await readerValues<Article>('metadata');
+        const byId = new Map(records.map(a => [a.id, a]));
+        rows = ids.map(id => byId.get(id)).filter((a): a is Article => !!a)
+          .filter(a => (!this.feedId || a.subscriptionId === this.feedId) && (!this.categoryId || this.feeds.some(f => f.id === a.subscriptionId && f.categoryId === this.categoryId)));
+      } else {
+        const data = await getArticles({ subscriptionId: this.feedId ?? undefined, categoryId: this.categoryId ?? undefined,
+          unread: this.unreadOnly || undefined, limit: PAGE_SIZE, offset }, force);
+        rows = data.articles; hasMore = !data.truncated && rows.length === PAGE_SIZE;
       }
-      this.offset += data.articles.length;
-      this.hasMore = !data.truncated && data.articles.length === PAGE_SIZE;
-    } catch {
-      // Keep what loaded; the next scroll retries
+      if (this.destroyed || generation !== this.requestGeneration) return;
+      const next = replace ? [] : [...this.articles];
+      // Exact original URL only: do not guess from titles or strip query parameters.
+      const key = (a: Article): string => { try { const url = new URL(a.sourceUrl); url.hash = ''; return url.href; } catch { return `id:${a.id}`; } };
+      const keys = new Set(next.map(key));
+      for (const a of rows) if (!keys.has(key(a))) {
+        keys.add(key(a)); next.push({ ...a, excerpt: stripHtml(a.summary || '').slice(0,140), thumbnail: firstImage(a.summary || ''), feedTitle: this.feedTitleOf(a.subscriptionId), feedUrl: this.feedUrlOf(a.subscriptionId) });
+      }
+      this.articles = next; this.offset = offset + rows.length; this.hasMore = hasMore; this.loaded = true;
+    } catch (error) {
+      if (generation === this.requestGeneration) this.error = error instanceof ApiError && error.status > 0
+        ? `服务器返回 HTTP ${error.status}，已有内容已保留。请稍后重试。` : '网络连接失败，已有内容已保留。请联网后重试。';
     } finally {
-      this.loading = false;
-      this.renderList();
+      if (generation === this.requestGeneration) { this.loading = false; if (!this.destroyed) this.renderList(); }
     }
   }
 
@@ -214,23 +237,20 @@ export class MobileArticleList {
   };
 
   private async handleRefresh(): Promise<void> {
+    if (this.refreshing || this.loading) return;
+    this.refreshing = true; this.refreshMessage = '正在逐个更新订阅源…'; this.render();
     try {
-      this.refreshMessage = refreshFeedback(await refreshFeeds());
-    } catch (error) {
-      this.refreshMessage = error instanceof Error ? error.message : t('refresh_failed');
-    }
-    if (this.refreshStatusEl) {
-      this.refreshStatusEl.textContent = this.refreshMessage;
-      this.refreshStatusEl.hidden = !this.refreshMessage;
-    }
-    this.articles = [];
-    this.offset = 0;
-    this.hasMore = true;
-    await this.loadMore();
+      this.refreshMessage = refreshFeedback(await refreshFeeds((done,total) => {
+        if (this.refreshStatusEl) this.refreshStatusEl.textContent = `正在更新订阅源 ${done}/${total}`;
+      }));
+      await this.loadMore(true, true);
+    } catch { this.refreshMessage = '订阅更新失败，已有列表已保留。请联网后重试。'; }
+    finally { this.refreshing = false; if (!this.destroyed) this.render(); }
   }
 
   /** Full render: title row, control row, scroll list. */
   private render(): void {
+    const previousTop = this.scrollEl?.scrollTop ?? 0;
     this.element.innerHTML = '';
 
     // ---- Title row ----
@@ -248,55 +268,28 @@ export class MobileArticleList {
     const titleActions = document.createElement('div');
     titleActions.className = 'mobile-articles__title-actions';
 
-    this.themeBtn = this.iconButton(this.themeIcon(), t('theme'), () => this.cycleTheme());
-    const selectBtn = this.iconButton(iconCheckCheck(), t('mark_all_read'), () => void this.markAllRead());
-
-    titleActions.appendChild(this.themeBtn);
-    titleActions.appendChild(selectBtn);
-
-    titleRow.appendChild(avatar);
-    titleRow.appendChild(this.titleEl);
-    titleRow.appendChild(titleActions);
-    this.element.appendChild(titleRow);
-
-    // ---- Control row: pill tabs + circular buttons ----
-    const controls = document.createElement('div');
-    controls.className = 'mobile-articles__controls';
-
-    const tab = document.createElement('button');
-    tab.className = 'mobile-articles__tab';
-    tab.type = 'button';
-    tab.innerHTML = `<span class="mobile-articles__tab-icon" aria-hidden="true">${iconFileText(16)}</span><span>${t('articles')}</span><span class="mobile-articles__tab-dot" aria-hidden="true"></span>`;
-    controls.appendChild(tab);
-
-    const btnGroup = document.createElement('div');
-    btnGroup.className = 'mobile-articles__btn-group';
-    btnGroup.appendChild(this.iconButton(iconRefresh(), t('refresh'), () => void this.handleRefresh()));
-    // The unread/all pair drives one piece of state; each button selects a
-    // side of it (rather than both toggling), so the row always shows which
-    // filter is active via aria-pressed.
-    this.unreadBtn = this.iconButton(iconUnread(), t('unread_only'), () => this.setUnreadOnly(true));
-    this.allBtn = this.iconButton(iconList(), t('all'), () => this.setUnreadOnly(false));
-    btnGroup.appendChild(this.unreadBtn);
-    btnGroup.appendChild(this.allBtn);
-    this.syncFilterButtons();
-    controls.appendChild(btnGroup);
-
-    const layoutButton = document.createElement('button');
-    layoutButton.type = 'button';
-    layoutButton.textContent = this.columns ? '▤' : '▦';
-    layoutButton.setAttribute('aria-label', t('layout_toggle'));
-    layoutButton.setAttribute('aria-pressed', String(this.columns));
-    layoutButton.addEventListener('click', () => {
+    const refresh = this.iconButton(iconRefresh(), '抓取订阅源更新', () => void this.handleRefresh());
+    this.refreshButton = refresh;
+    refresh.disabled = this.refreshing || this.loading; titleActions.appendChild(refresh);
+    const layoutButton = this.iconButton(iconList(), t('layout_toggle'), () => {
       this.columns = !this.columns;
       try { localStorage.setItem('cfrss.mobile_columns', this.columns ? '2' : '1'); } catch { /* optional */ }
-      layoutButton.setAttribute('aria-pressed', String(this.columns));
-      layoutButton.textContent = this.columns ? '▤' : '▦';
-      if (this.listEl) this.listEl.className = `mobile-articles__list${this.columns ? ' article-grid' : ''}`;
+      layoutButton.setAttribute('aria-pressed',String(this.columns));
+      if (this.listEl) this.listEl.className=`mobile-articles__list${this.columns?' article-grid':''}`;
     });
-    controls.appendChild(layoutButton);
+    layoutButton.setAttribute('aria-pressed', String(this.columns)); titleActions.appendChild(layoutButton);
+    titleRow.appendChild(this.titleEl); titleRow.appendChild(titleActions); this.element.appendChild(titleRow);
+    const controls = document.createElement('div'); controls.className = 'mobile-articles__controls';
+    for (const [mode, label] of [['unread','未读'],['all','全部'],['recent','最近阅读']] as const) {
+      const button = document.createElement('button'); button.type = 'button'; button.textContent = label;
+      button.setAttribute('aria-pressed', String(mode === (this.recent ? 'recent' : this.unreadOnly ? 'unread' : 'all')));
+      button.addEventListener('click', () => {
+        if (this.loading) return;
+        selectedMode = mode; this.recent = mode === 'recent'; this.unreadOnly = mode === 'unread';
+        this.articles = []; this.offset = 0; this.hasMore = true; this.loaded = false; this.render(); void this.loadMore();
+      }); controls.appendChild(button);
+    }
     this.element.appendChild(controls);
-
     // Native select is keyboard/touch accessible and works on older E-Ink browsers.
     const filterLabel = document.createElement('label');
     filterLabel.className = 'mobile-articles__filter';
@@ -328,6 +321,9 @@ export class MobileArticleList {
     filterLabel.appendChild(caption);
     filterLabel.appendChild(select);
     this.element.appendChild(filterLabel);
+    const more=document.createElement('details');const summary=document.createElement('summary');summary.textContent='更多操作';more.appendChild(summary);
+    const reload=document.createElement('button');reload.type='button';reload.textContent='重新加载文章列表（不抓取订阅）';reload.addEventListener('click',()=>void this.loadMore(true,true));more.appendChild(reload);
+    const read=document.createElement('button');read.type='button';read.textContent='将当前已加载文章标记已读';read.addEventListener('click',()=>void this.markAllRead());more.appendChild(read);this.element.appendChild(more);
     if (this.metadataError) {
       const message = document.createElement('p');
       message.setAttribute('role', 'status');
@@ -353,6 +349,7 @@ export class MobileArticleList {
 
     this.element.appendChild(scroll);
     this.renderList();
+    if (this.scrollEl) this.scrollEl.scrollTop = previousTop;
   }
 
   /** Build a circular icon button from inline SVG markup. */
@@ -405,30 +402,42 @@ export class MobileArticleList {
   }
 
   private async markAllRead(): Promise<void> {
-    const unread = this.articles.filter((a) => !a.isRead);
-    for (const article of unread) {
-      article.isRead = true;
-      void fetch(`/api/articles/${article.id}/read`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ isRead: true }),
-      }).catch(() => undefined);
-    }
-    this.renderList();
+    if(this.loading || this.refreshing)return;
+    if(navigator.onLine===false){this.refreshMessage='标记已读需要联网，未同步到服务器。';this.render();return;}
+    this.refreshing=true;let saved=0;
+    try {
+      for(const article of this.articles.filter(a=>!a.isRead)) {
+        const response=await fetch(`/api/articles/${encodeURIComponent(article.id)}/read`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({isRead:true})});
+        if(!response.ok)throw new Error();article.isRead=true;saved++;
+      }
+      this.refreshMessage=`已同步 ${saved} 篇文章的已读状态。`;
+    }catch{this.refreshMessage=`已同步 ${saved} 篇，其余未完成，请联网后手动重试。`;}
+    finally{this.refreshing=false;if(!this.destroyed)this.render();}
   }
 
   /** Re-render only the card list (keeps scroll position). */
   private renderList(): void {
     if (!this.listEl) return;
+    if(this.refreshButton)this.refreshButton.disabled=this.loading||this.refreshing;
     const scrollTop = this.scrollEl?.scrollTop ?? 0;
     this.listEl.innerHTML = '';
 
-    if (this.articles.length === 0 && !this.loading) {
+    if(readerPersistenceState()==='unavailable'){const warning=document.createElement('p');warning.setAttribute('role','status');warning.textContent='当前浏览器未能持久保存阅读缓存；关闭页面后这些内容可能不可用。';this.listEl.appendChild(warning);}
+    if (this.error) {
+      const error = document.createElement('p'); error.setAttribute('role','alert'); error.textContent = this.error; this.listEl.appendChild(error);
+      const retry = document.createElement('button'); retry.type = 'button'; retry.textContent = '重新加载列表'; retry.addEventListener('click', () => void this.loadMore(true, true)); this.listEl.appendChild(retry);
+    }
+    const state = readerDataState(articlePageKey({ subscriptionId: this.feedId ?? undefined, categoryId: this.categoryId ?? undefined, unread: this.unreadOnly || undefined, limit: PAGE_SIZE, offset: 0 }));
+    if (this.recent) { const status=document.createElement('p');status.setAttribute('role','status');status.textContent='本机最近阅读，最多保留100篇。';this.listEl.appendChild(status); }
+    if ((state === 'cached' || state === 'offline' || navigator.onLine === false)) {
+      const status = document.createElement('p'); status.setAttribute('role','status'); status.textContent = '正在显示本地缓存；联网后可刷新更新。'; this.listEl.appendChild(status);
+    }
+    if (this.articles.length === 0 && !this.loading && this.loaded && !this.error) {
       const empty = document.createElement('div');
       empty.className = 'mobile-articles__empty';
       // Distinguish "you've read everything" from "this feed has nothing" —
       // otherwise the default unread filter makes a read-up list look broken.
-      empty.textContent = this.unreadOnly ? t('no_unread') : t('no_articles');
+      empty.textContent = this.recent ? '尚无最近阅读记录。' : state === 'offline' ? '本地缓存中没有符合条件的文章，请联网后重新加载。' : this.unreadOnly ? t('no_unread') : t('no_articles');
       this.listEl.appendChild(empty);
     }
 
@@ -475,7 +484,7 @@ export class MobileArticleList {
       source.appendChild(dot);
     }
 
-    const favicon = faviconFor(article.feedUrl);
+    const favicon = '';
     if (favicon) {
       const img = document.createElement('img');
       img.className = 'mobile-article-card__favicon';

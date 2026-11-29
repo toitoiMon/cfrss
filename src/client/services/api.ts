@@ -1,3 +1,4 @@
+import { cachedReaderValue, saveReaderValue, saveReaderBatch, currentReaderEpoch, resetReaderSession, onReaderReset, readerValues, readerSessionActive } from './reader-cache';
 /**
  * Frontend API client service for the RSS Reader.
  * Provides typed fetch wrappers for all backend endpoints with error handling and retry logic.
@@ -229,13 +230,22 @@ async function apiRequest<T>(
   method: string,
   path: string,
   body?: unknown,
-  options?: { retries?: number; rawResponse?: boolean }
+  options?: { retries?: number; rawResponse?: boolean; timeoutMs?: number }
 ): Promise<T> {
-  const maxRetries = options?.retries ?? 1;
+  const requestEpoch = currentReaderEpoch(), requestToken = authToken;
+  const assertSession = (): void => {
+    if (requestEpoch !== currentReaderEpoch() || requestToken !== authToken)
+      throw new ApiError(0, { code: 'SESSION_CHANGED', message: '登录会话已改变。', retryable: false });
+  };
+  const maxRetries = options?.retries ?? (method === 'GET' ? 1 : 0);
+  if (method !== 'GET' && typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new ApiError(0, { code: 'OFFLINE', message: '此操作需要联网，未保存到服务器。', retryable: false });
+  }
   let lastError: Error | null = null;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
+      assertSession();
       const headers: Record<string, string> = {};
 
       if (authToken) {
@@ -262,7 +272,12 @@ async function apiRequest<T>(
         fetchOptions.body = body instanceof FormData ? body : JSON.stringify(body);
       }
 
-      const response = await fetch(path, fetchOptions);
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(), options?.timeoutMs ?? 12000);
+      let response: Response;
+      try { response = await fetch(path, { ...fetchOptions, signal: abort.signal }); }
+      finally { clearTimeout(timer); }
+      assertSession();
 
       // On 5xx, retry if attempts remain
       if (response.status >= 500 && attempt < maxRetries) {
@@ -282,6 +297,13 @@ async function apiRequest<T>(
             retryable: response.status >= 500,
           };
         }
+        assertSession();
+        if (response.status === 401 && errorBody.code === 'UNAUTHORIZED') {
+          const activeSession = readerSessionActive();
+          const cleanup = resetReaderSession(), revokedEpoch = currentReaderEpoch();
+          await cleanup;
+          if (activeSession && revokedEpoch === currentReaderEpoch() && requestToken === authToken && typeof window !== 'undefined' && window.dispatchEvent) window.dispatchEvent(new Event('reader-auth-revoked'));
+        }
         throw new ApiError(response.status, errorBody);
       }
 
@@ -292,8 +314,11 @@ async function apiRequest<T>(
 
       // Parse JSON response
       const data = await response.json() as T;
+      assertSession();
       return data;
     } catch (err) {
+      // An old request must neither retry with new credentials nor revoke them.
+      if (!(err instanceof ApiError)) assertSession();
       // Network failure — retry if attempts remain
       if (err instanceof ApiError) {
         throw err; // Don't retry client errors (4xx)
@@ -321,13 +346,67 @@ async function apiRequest<T>(
   throw lastError || new Error(t('request_failed'));
 }
 
+// Reader cache is deliberately restricted to public-shaped reading records.
+const pendingReads = new Map<string, Promise<unknown>>();
+const readStates = new Map<string, 'network' | 'cached' | 'offline'>();
+onReaderReset(() => { pendingReads.clear(); readStates.clear(); });
+export function readerDataState(key: string): 'network' | 'cached' | 'offline' | undefined { return readStates.get(key); }
+async function readerRead<T>(kind: 'catalog' | 'pages' | 'bodies', id: string, load: () => Promise<T>, force = false, allowFallback = true): Promise<T> {
+  const key = `${kind}:${id}`, generation = currentReaderEpoch();
+  let cached = await cachedReaderValue<T>(kind, id);
+  if (kind === 'pages' && cached) {
+    const page = cached.value as ArticleListResponse & { articleIds?: string[] };
+    if (page.articleIds) {
+      const rows = await Promise.all(page.articleIds.map(articleId => cachedReaderValue<Article>('metadata', articleId)));
+      cached = rows.some(row => !row) ? null : { time: cached.time, value: { articles: rows.map(row=>row!.value), truncated: page.truncated, limit: page.limit, offset: page.offset } as T };
+    }
+  }
+  const network = (): Promise<T> => {
+    const previous = pendingReads.get(key); if (previous) return previous as Promise<T>;
+    const job = load().then(async value => {
+      if (generation !== currentReaderEpoch()) throw new ApiError(0, { code: 'SESSION_CHANGED', message: '登录会话已改变。', retryable: false });
+      const diskValue = kind === 'pages' ? { ...(value as ArticleListResponse), articles: undefined, articleIds: (value as ArticleListResponse).articles.map(a=>a.id) }
+        : kind === 'catalog' && id === 'subscriptions' ? (value as Subscription[]).map(s=>({ ...s, url: readingFeedOrigin(s.url) })) : value;
+      await saveReaderValue(kind, id, diskValue, generation);
+      if (generation !== currentReaderEpoch()) throw new ApiError(0, { code:'SESSION_CHANGED', message:'登录会话已改变。', retryable:false });
+      readStates.set(id, 'network'); return value;
+    }).catch(error => { if(generation===currentReaderEpoch())readStates.set(id, cached ? 'offline' : 'network'); throw error; })
+      .finally(() => { if (pendingReads.get(key) === job) pendingReads.delete(key); });
+    pendingReads.set(key, job); return job;
+  };
+  if (cached && !force) {
+    readStates.set(id, 'cached');
+    if (Date.now() - cached.time > (kind === 'bodies' ? 24*3600000 : 60000) && (typeof navigator === 'undefined' || navigator.onLine !== false)) void network().catch(() => undefined);
+    return cached.value;
+  }
+  try { return await network(); }
+  catch (error) { if (allowFallback && cached && generation === currentReaderEpoch() && !(error instanceof ApiError && error.status === 401)) { readStates.set(id, 'offline'); return cached.value; } throw error; }
+}
+function readingFeedOrigin(url:string):string {
+  try { const parsed=new URL(url); return ['https:','http:'].includes(parsed.protocol)?parsed.origin:''; } catch { return ''; }
+}
+function readingArticle(a: Article): Article {
+  return { id: a.id, subscriptionId: a.subscriptionId, title: a.title, author: a.author,
+    publishedAt: a.publishedAt, summary: a.summary, contentUrl: a.contentUrl,
+    sourceUrl: a.sourceUrl, isRead: a.isRead, fetchedAt: a.fetchedAt };
+}
+export function articlePageKey(opts?: ArticleListOptions): string {
+  return JSON.stringify([!!opts?.unread, opts?.subscriptionId || '', opts?.categoryId || '', opts?.limit ?? 20, opts?.offset ?? 0]);
+}
+
 // === Subscription API ===
 
 // Personal study-list requests are manual and NEVER retried, including reads.
 // These calls carry the reader login only. The upstream secret stays in Worker.
-export async function getEudicCategories(): Promise<EudicCategory[]> {
-  return (await apiRequest<{ categories: EudicCategory[] }>('GET', '/api/eudic/categories', undefined, { retries: 0 })).categories;
+export async function getEudicCategories(force=false): Promise<EudicCategory[]> {
+  const cached=await cachedReaderValue<EudicCategory[]>('catalog','eudic');
+  if(cached && !force && Date.now()-cached.time<30*60000)return cached.value;
+  const generation=currentReaderEpoch();
+  const categories=(await apiRequest<{ categories: EudicCategory[] }>('GET','/api/eudic/categories',undefined,{retries:0})).categories;
+  const safe=categories.map(c=>({id:c.id,name:c.name,language:c.language}));
+  await saveReaderValue('catalog','eudic',safe,generation);return safe;
 }
+
 export async function getEudicWord(word: string): Promise<EudicWord | null> {
   return (await apiRequest<{ word: EudicWord | null }>('GET', `/api/eudic/word?${new URLSearchParams({ word })}`, undefined, { retries: 0 })).word;
 }
@@ -341,9 +420,11 @@ export function addEudicWord(input: EudicAddInput): Promise<EudicAddResult> {
 /**
  * Get all subscriptions.
  */
-export async function getSubscriptions(): Promise<Subscription[]> {
-  const data = await apiRequest<{ subscriptions: Subscription[] }>('GET', '/api/subscriptions');
-  return data.subscriptions;
+export async function getSubscriptions(force = false, allowCachedFallback = true): Promise<Subscription[]> {
+  return readerRead('catalog', 'subscriptions', async () => {
+    const data = await apiRequest<{ subscriptions: Subscription[] }>('GET', '/api/subscriptions');
+    return data.subscriptions.map(s => ({ id: s.id, url: s.url, title: s.title, categoryId: s.categoryId, createdAt: s.createdAt, lastFetchedAt: s.lastFetchedAt, unreadCount: s.unreadCount, disabled: s.disabled, failCount: s.failCount }));
+  }, force, allowCachedFallback);
 }
 
 /**
@@ -399,9 +480,11 @@ export async function moveSubscription(id: string, categoryId: string): Promise<
 /**
  * Get all categories.
  */
-export async function getCategories(): Promise<Category[]> {
-  const data = await apiRequest<{ categories: Category[] }>('GET', '/api/categories');
-  return data.categories;
+export async function getCategories(force = false): Promise<Category[]> {
+  return readerRead('catalog', 'categories', async () => {
+    const data = await apiRequest<{ categories: Category[] }>('GET', '/api/categories');
+    return data.categories.map(c => ({ id: c.id, name: c.name, order: c.order }));
+  }, force);
 }
 
 /**
@@ -432,7 +515,7 @@ export async function deleteCategory(id: string): Promise<void> {
 /**
  * Get a paginated list of articles with optional filters.
  */
-export async function getArticles(opts?: ArticleListOptions): Promise<ArticleListResponse> {
+export async function getArticles(opts?: ArticleListOptions, force = false): Promise<ArticleListResponse> {
   const params = new URLSearchParams();
   if (opts?.unread) params.set('unread', 'true');
   if (opts?.subscriptionId) params.set('subscriptionId', opts.subscriptionId);
@@ -443,7 +526,24 @@ export async function getArticles(opts?: ArticleListOptions): Promise<ArticleLis
   const query = params.toString();
   const path = query ? `/api/articles?${query}` : '/api/articles';
 
-  return apiRequest<ArticleListResponse>('GET', path);
+  try { return await readerRead('pages', articlePageKey(opts), async () => {
+    const generation = currentReaderEpoch();
+    const data = await apiRequest<ArticleListResponse>('GET', path);
+    const articles = data.articles.map(readingArticle);
+    await saveReaderBatch(articles.map(a => ({ kind: 'metadata' as const, id: a.id, value: a })), generation);
+    return { articles, truncated: data.truncated, limit: data.limit, offset: data.offset };
+  }, force); } catch (error) {
+    if(error instanceof ApiError && (error.status===401 || error.code==='SESSION_CHANGED'))throw error;
+    const records=await readerValues<Article>('metadata');
+    if(!records.length)throw error;
+    const subscriptions=(await cachedReaderValue<Subscription[]>('catalog','subscriptions'))?.value || [];
+    const rows=records.filter(a=>(!opts?.unread || !a.isRead) && (!opts?.subscriptionId || a.subscriptionId===opts.subscriptionId)
+      && (!opts?.categoryId || subscriptions.some(s=>s.id===a.subscriptionId && s.categoryId===opts.categoryId)))
+      .sort((a,b)=>Date.parse(b.publishedAt)-Date.parse(a.publishedAt));
+    const offset=opts?.offset ?? 0,limit=opts?.limit ?? 20;
+    readStates.set(articlePageKey(opts),'offline');
+    return {articles:rows.slice(offset,offset+limit),truncated:false,limit,offset};
+  }
 }
 
 /**
@@ -464,6 +564,7 @@ export async function getArticle(id: string): Promise<Article> {
 export interface ArticleDetail {
   id: string;
   subscriptionId?: string;
+  isRead?: boolean;
   title: string;
   author: string;
   publishedAt: string;
@@ -477,11 +578,15 @@ export interface ArticleDetail {
  * Get one article including its HTML body.
  */
 export async function getArticleDetail(id: string): Promise<ArticleDetail> {
-  const data = await apiRequest<{ article: ArticleDetail }>(
-    'GET',
-    `/api/articles/${encodeURIComponent(id)}`
-  );
-  return data.article;
+  return readerRead('bodies', id, async () => {
+    const generation = currentReaderEpoch();
+    const data = await apiRequest<{ article: ArticleDetail }>('GET', `/api/articles/${encodeURIComponent(id)}`);
+    const a = data.article;
+    const existing = await cachedReaderValue<Article>('metadata', id);
+    await saveReaderValue('metadata', id, readingArticle({ ...existing?.value, id: a.id, subscriptionId: a.subscriptionId || '', title: a.title, author: a.author, publishedAt: a.publishedAt, summary: a.summary || '', sourceUrl: a.sourceUrl, contentUrl: existing?.value.contentUrl || '', isRead: a.isRead ?? existing?.value.isRead ?? false, fetchedAt: existing?.value.fetchedAt || new Date().toISOString() }), generation);
+    return { id: a.id, subscriptionId: a.subscriptionId, title: a.title, author: a.author,
+      publishedAt: a.publishedAt, htmlContent: a.htmlContent, summary: a.summary, sourceUrl: a.sourceUrl };
+  });
 }
 
 // === Bookmark API ===
@@ -532,27 +637,16 @@ export async function removeBookmark(articleId: string): Promise<void> {
  * single request gets killed (Cloudflare error 1102). We chunk the
  * subscriptions and refresh each chunk in its own request, merging the totals.
  */
-export async function refreshFeeds(onProgress?: (done: number, total: number) => void): Promise<RefreshResult> {
-  const CHUNK_SIZE = 8;
+async function performRefreshFeeds(onProgress?: (done: number, total: number) => void): Promise<RefreshResult> {
+  const CHUNK_SIZE = 1;
 
-  let ids: string[];
-  try {
-    const subscriptions = await getSubscriptions();
-    ids = subscriptions.map((s) => s.id);
-  } catch {
-    // Can't list subscriptions — fall back to an unfiltered refresh
-    return apiRequest<RefreshResult>('POST', '/api/articles/refresh');
-  }
-
-  if (ids.length <= CHUNK_SIZE) {
-    return apiRequest<RefreshResult>('POST', '/api/articles/refresh');
-  }
+  const ids = (await getSubscriptions(true, false)).map(s => s.id);
 
   const merged: RefreshResult = { refreshed: 0, newArticles: 0, failures: [], warnings: [] };
   let done = 0;
   for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
     const chunk = ids.slice(i, i + CHUNK_SIZE);
-    const result = await apiRequest<RefreshResult>('POST', '/api/articles/refresh', { ids: chunk }, { retries: 2 });
+    const result = await apiRequest<RefreshResult>('POST', '/api/articles/refresh', { ids: chunk }, { retries: 0 });
     merged.refreshed += result.refreshed;
     merged.newArticles += result.newArticles;
     merged.failures.push(...result.failures);
@@ -563,6 +657,13 @@ export async function refreshFeeds(onProgress?: (done: number, total: number) =>
   return merged;
 }
 
+let refreshingFeeds: Promise<RefreshResult> | null = null;
+export function refreshFeeds(onProgress?: (done: number, total: number) => void): Promise<RefreshResult> {
+  if (refreshingFeeds) return refreshingFeeds;
+  refreshingFeeds = performRefreshFeeds(onProgress).finally(() => { refreshingFeeds = null; });
+  return refreshingFeeds;
+}
+
 /** A small status message prevents HTTP/parse failures and limits being hidden by reload. */
 export function refreshFeedback(result: RefreshResult): string {
   const parts: string[] = [];
@@ -571,6 +672,7 @@ export function refreshFeedback(result: RefreshResult): string {
       `${f.subscriptionTitle || f.subscriptionId} (${f.reason || 'error'}: ${f.error})`).join('; '));
   }
   if (result.warnings?.length) parts.push(t('refresh_limited'));
+  if (!parts.length) parts.push(result.newArticles ? `刷新完成，新增 ${result.newArticles} 篇文章。` : '刷新完成，没有新文章。');
   return parts.join(' ');
 }
 
@@ -864,4 +966,9 @@ export interface ServerVersion {
  */
 export async function getServerVersion(): Promise<ServerVersion> {
   return apiRequest<ServerVersion>('GET', '/api/version');
+}
+
+export interface SegmentRequest { articleId: string; provider: 'legacy' | 'azure' | 'cloudflare'; scope: 'full' | 'summary' | 'meaning'; texts: string[]; sourceLanguage?: string; force?: boolean; probe?: boolean }
+export function translateReadingSegments(input: SegmentRequest): Promise<{ texts: string[]; complete: boolean; cached: boolean; scope: string; probe?: boolean }> {
+  return apiRequest('POST','/api/translation',input,{ retries:0, timeoutMs: input.provider === 'legacy' ? 95000 : 25000 });
 }

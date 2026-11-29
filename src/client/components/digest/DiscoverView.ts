@@ -21,7 +21,7 @@ export class DiscoverView {
     this.abort?.abort(); this.card?.destroy(); this.card = null;
     this.container.innerHTML = '';
     const tabs = document.createElement('div'); tabs.className = 'discover-tabs';
-    for (const [value, key] of [['random', 'random_reading'], ['digest', 'daily_digest']] as const) {
+    for (const [value, key] of [['random', 'random_reading']] as const) {
       const button = document.createElement('button'); button.type = 'button'; button.textContent = t(key);
       button.setAttribute('aria-pressed', String(mode === value));
       button.addEventListener('click', () => void this.show(value)); tabs.appendChild(button);

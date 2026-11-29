@@ -4,6 +4,12 @@ let llmCalls = [];
 export default {
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.hostname === 'api.cognitive.microsofttranslator.com' && request.headers.get('Ocp-Apim-Subscription-Key') === 'offline-test-native-mt') {
+      const texts=await request.json();
+      if(texts[0]?.Text==='redirect')return new Response(null,{status:307,headers:{Location:'https://redirect-target.example/no-mt-forward'}});
+      if(texts[0]?.Text==='disconnect')return new Response('[{"translations":[');
+      return Response.json(texts.map(({Text})=>({translations:[{text:'中文：'+Text,to:'zh-Hans'}]})));
+    }
     if (url.hostname === 'runtime-fixture-control.example' && url.pathname.startsWith('/llm/')) {
       if (url.pathname === '/llm/reset') llmCalls = [];
       return Response.json({ calls: llmCalls });

@@ -13,12 +13,18 @@ const token = 'offline-test-profile-reader';
 async function syntheticFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const url = String(input);
   if (url.startsWith('https://api.github.com/')) { githubCalls++; return new Response(archive); }
+  if (url.startsWith('https://api.cognitive.microsofttranslator.com/')) {
+    calls++; const values=JSON.parse(String(init?.body));
+    const text=JSON.stringify(values.map((item: {Text:string})=>({translations:[{text:scenario.chineseOutput?'汉'.repeat(item.Text.length*(scenario.expansion??1)):item.Text.repeat(scenario.expansion??1),to:'zh-Hans'}]})));
+    const bytes=new TextEncoder().encode(text), size=scenario.responseChunkBytes??16384;
+    return new Response(new ReadableStream({start(c){for(let i=0;i<bytes.length;i+=size)c.enqueue(bytes.slice(i,i+size));c.close();}}),{headers:{'Content-Type':'application/json'}});
+  }
   if (!url.startsWith('https://profile-llm.example/')) throw new Error('Synthetic outbound only');
   calls++;
   const request = JSON.parse(String(init?.body));
   const prompt = request.messages[1].content;
   let content: string;
-  if (scenario.kind === 'translate') {
+  if (scenario.kind === 'translate' || scenario.kind === 'segments') {
     const values = JSON.parse(prompt) as string[];
     content = JSON.stringify(values.map(value => value.repeat(scenario.expansion ?? 1)));
   } else if (scenario.kind === 'digest') {
@@ -73,6 +79,6 @@ export default {
       return Response.json({ ready:true });
     }
     if (path === '/__profile/stats') return Response.json({ calls,githubCalls });
-    return app.fetch(request, { ...bindings, AUTH_TOKEN:token, ENCRYPTION_KEY:enc });
+    return app.fetch(request, { ...bindings, AUTH_TOKEN:token, ENCRYPTION_KEY:enc, AZURE_TRANSLATOR_KEY:'offline-test-profile-azure' });
   },
 };

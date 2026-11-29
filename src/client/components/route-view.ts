@@ -1,3 +1,5 @@
+import { TranslationTestPanel } from './settings/TranslationTestPanel';
+import { clearStoredToken } from './LoginGate';
 /**
  * RouteView — mounts the real feature component for the active route into a
  * container element and tears down the previous one on navigation.
@@ -96,7 +98,7 @@ export class RouteView {
         const list = new MobileArticleList({
           container: view,
           ...filter,
-          onSelect: (id) => navigate(`/articles/${encodeURIComponent(id)}${filterQuery(filter)}`),
+          onSelect: (id) => { lastArticleIds = list.getArticleIds(); navigate(`/articles/${encodeURIComponent(id)}${filterQuery(filter)}`); },
         });
         this.mounted = list;
         await list.init();
@@ -120,6 +122,7 @@ export class RouteView {
           articleId,
           getArticleIds: () => lastArticleIds,
         });
+        this.mounted = detail;
         await detail.init();
         if (gen !== this.generation) {
           detail.destroy();
@@ -135,6 +138,7 @@ export class RouteView {
           lastArticleIds = ids;
           navigate(`/articles/${encodeURIComponent(id)}`);
         });
+        this.mounted = card;
         await card.init();
         if (gen !== this.generation) {
           card.destroy();
@@ -146,6 +150,7 @@ export class RouteView {
 
       case 'bookmarks': {
         const bookmarks = new BookmarksView({ container: view });
+        this.mounted = bookmarks;
         await bookmarks.init();
         if (gen !== this.generation) {
           bookmarks.destroy();
@@ -177,8 +182,9 @@ export class RouteView {
     }> = [
       { icon: '🎨', titleKey: 'theme', descKey: 'settings_theme_desc', component: new ThemeToggle() },
       { icon: '🌐', titleKey: 'language', descKey: 'settings_language_desc', component: new LanguageSwitch() },
+      { icon: '🌐', titleKey: 'translate', descKey: 'settings_llm_desc', component: new TranslationTestPanel() },
       { icon: '🤖', titleKey: 'llm_config', descKey: 'settings_llm_desc', component: new LLMConfigPanel() },
-      { icon: '🔊', titleKey: 'tts_config', descKey: 'settings_tts_desc', component: new TTSConfigPanel() },
+
       { icon: '🐙', titleKey: 'github_config', descKey: 'settings_github_desc', component: new GitHubConfigPanel() },
       { icon: '🔒', titleKey: 'password', descKey: 'settings_password_desc', component: new PasswordPanel() },
       { icon: '🏷️', titleKey: 'version', descKey: 'settings_version_desc', component: new VersionInfo() },
@@ -214,6 +220,8 @@ export class RouteView {
       wrap.appendChild(sectionEl);
     }
 
+    const logout = document.createElement('button'); logout.type = 'button'; logout.textContent = '退出登录并清除本地阅读缓存';
+    logout.addEventListener('click', async () => { await clearStoredToken(); window.location.reload(); }); wrap.appendChild(logout);
     view.appendChild(wrap);
 
     return {

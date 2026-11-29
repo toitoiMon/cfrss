@@ -15,6 +15,7 @@ export class TestElement {
   private properties = new Map<string, string>();
   style = { setProperty: (k: string, v: string) => this.properties.set(k, v), removeProperty: (k: string) => this.properties.delete(k), getPropertyValue: (k: string) => this.properties.get(k) ?? '' };
 
+  dataset: Record<string,string> = {};
   attrs: Record<string, string> = {};
   listeners: Record<string, ((event: any) => void)[]> = {};
   private text = '';
@@ -26,7 +27,8 @@ export class TestElement {
   get innerHTML(): string { return this.markup; }
   set innerHTML(value: string) { this.markup = value; this.children = []; this.text = ''; }
   get classList() { return { add: (value: string) => { this.className += ` ${value}`; } }; }
-  appendChild(child: TestElement): TestElement { this.children.push(child); child.parentElement = this; return child; }
+  appendChild(child: TestElement): TestElement { child.remove(); this.children.push(child); child.parentElement = this; return child; }
+  insertAdjacentElement(position: string, element: TestElement): void { if (position !== 'afterend' || !this.parentElement) return; const parent=this.parentElement; element.remove(); parent.children.splice(parent.children.indexOf(this)+1,0,element); element.parentElement=parent; }
   remove(): void { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter((c) => c !== this); }
   setAttribute(key: string, value: string): void { this.attrs[key] = value; }
   getAttribute(key: string): string | null { return this.attrs[key] ?? null; }

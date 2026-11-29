@@ -1,5 +1,5 @@
 import { it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { ArticleTranslation } from '../../../src/client/components/llm/ArticleTranslation';
+import { ArticleTranslation } from '../../../src/client/components/llm/LegacyArticleTranslation';
 import { TestElement, installTestDom, settleDom } from '../helpers/dom';
 import { setLanguage } from '../../../src/client/services/i18n';
 beforeEach(() => {

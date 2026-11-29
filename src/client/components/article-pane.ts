@@ -1,3 +1,4 @@
+import { readerValues, recentArticleIds } from '../services/reader-cache';
 /**
  * ArticlePane — Folo-style article preview list (middle column).
  * Cards show feed favicon, feed title, relative time, article title,
@@ -5,7 +6,7 @@
  * Supports infinite scroll, unread-only toggle and per-feed filtering.
  */
 
-import { getArticles, refreshFeeds, refreshFeedback } from '../services/api.js';
+import { readerDataState, articlePageKey, getSubscriptions, getArticles, refreshFeeds, refreshFeedback } from '../services/api.js';
 import { t, onLanguageChange } from '../services/i18n.js';
 import type { Article } from '../../types/index.js';
 
@@ -65,6 +66,11 @@ export class ArticlePane {
    * The "全部" segment switches to the full list.
    */
   private unreadOnly = true;
+  private recent = false;
+  private loadError = '';
+  private loaded = false;
+  private destroyed = false;
+  private generation = 0;
   private selectedId: string | null = null;
   private options: ArticlePaneOptions;
   private unsubscribeLang: (() => void) | null = null;
@@ -89,6 +95,7 @@ export class ArticlePane {
   }
 
   destroy(): void {
+    this.destroyed = true; this.generation++;
     this.unsubscribeLang?.();
     this.unsubscribeLang = null;
     this.scrollEl?.removeEventListener('scroll', this.handleScroll);
@@ -114,6 +121,7 @@ export class ArticlePane {
     if (filter.feedId === this.feedId && filter.categoryId === this.categoryId) return;
     this.feedId = filter.feedId;
     this.categoryId = filter.categoryId;
+    this.generation++; this.loading = false; this.articles = []; this.loaded = false;
     void this.reload();
   }
 
@@ -123,32 +131,35 @@ export class ArticlePane {
     this.element.querySelectorAll('.article-pane__card').forEach((el) => {
       el.classList.toggle('active', el.getAttribute('data-id') === articleId);
     });
-    if (articleId) {
-      this.element.querySelector(`.article-pane__card[data-id="${articleId}"]`)?.scrollIntoView({ block: 'nearest' });
-    }
+
   }
 
-  async reload(): Promise<void> {
-    this.articles = [];
+  async reload(force = false): Promise<void> {
     this.offset = 0;
     this.hasMore = true;
-    this.render();
-    await this.loadMore();
+    await this.loadMore(true, force);
   }
 
-  private async loadMore(): Promise<void> {
+  private async loadMore(replace = false, force = false): Promise<void> {
     if (this.loading || !this.hasMore) return;
-    this.loading = true;
+    this.loading = true; this.loadError = ''; const generation = ++this.generation; this.render();
 
     try {
-      const data = await getArticles({
+      const ids = this.recent ? await recentArticleIds() : [];
+      const records = this.recent ? await readerValues<Article>('metadata') : [];
+      const subscriptions = this.recent && this.categoryId ? await getSubscriptions() : [];
+      const data = this.recent ? { articles: ids.map(id => records.find(a => a.id === id)).filter((a): a is Article => !!a && (!this.feedId || a.subscriptionId === this.feedId) && (!this.categoryId || subscriptions.some(s => s.id === a.subscriptionId && s.categoryId === this.categoryId))), truncated: false } : await getArticles({
         subscriptionId: this.feedId ?? undefined,
         categoryId: this.categoryId ?? undefined,
         unread: this.unreadOnly || undefined,
         limit: PAGE_SIZE,
         offset: this.offset,
-      });
+      }, force);
+      if (this.destroyed || generation !== this.generation) return;
+      if (replace) this.articles = [];
+      this.loaded = true;
       for (const a of data.articles) {
+        if (this.articles.some(existing => existing.id === a.id || !!a.sourceUrl && existing.sourceUrl === a.sourceUrl)) continue;
         this.articles.push({
           ...a,
           excerpt: stripHtml(a.summary || '').slice(0, 120),
@@ -158,10 +169,9 @@ export class ArticlePane {
       this.offset += data.articles.length;
       this.hasMore = !data.truncated && data.articles.length === PAGE_SIZE;
     } catch {
-      // keep whatever loaded; next scroll retries
+      this.loadError = '连接失败，已有文章已保留。请联网后重试。';
     } finally {
-      this.loading = false;
-      this.render();
+      if (generation === this.generation) { this.loading = false; if (!this.destroyed) this.render(); }
     }
   }
 
@@ -179,12 +189,13 @@ export class ArticlePane {
     this.setHeaderRefreshing(true);
     try {
       this.refreshMessage = refreshFeedback(await refreshFeeds());
+      await this.reload(true);
     } catch (error) {
       this.refreshMessage = error instanceof Error ? error.message : t('refresh_failed');
     }
     this.refreshing = false;
     this.setHeaderRefreshing(false);
-    await this.reload();
+    this.render();
   }
 
   private setHeaderRefreshing(on: boolean): void {
@@ -225,7 +236,8 @@ export class ArticlePane {
     // colour-only.
     unreadBtn.setAttribute('aria-pressed', String(this.unreadOnly));
     unreadBtn.addEventListener('click', () => {
-      if (!this.unreadOnly) {
+      if (!this.unreadOnly || this.recent) {
+        this.recent = false; this.articles = [];
         this.unreadOnly = true;
         void this.reload();
       }
@@ -238,7 +250,8 @@ export class ArticlePane {
     allBtn.title = t('all');
     allBtn.setAttribute('aria-pressed', String(!this.unreadOnly));
     allBtn.addEventListener('click', () => {
-      if (this.unreadOnly) {
+      if (this.unreadOnly || this.recent) {
+        this.recent = false; this.articles = [];
         this.unreadOnly = false;
         void this.reload();
       }
@@ -252,6 +265,8 @@ export class ArticlePane {
     seg.setAttribute('aria-label', t('articles'));
     seg.appendChild(unreadBtn);
     seg.appendChild(allBtn);
+    const recent = document.createElement('button'); recent.type = 'button'; recent.className = 'article-pane__seg-btn'; recent.textContent = '最近阅读'; recent.setAttribute('aria-pressed',String(this.recent));
+    recent.addEventListener('click', () => { if (this.loading) return; this.recent = true; this.unreadOnly = false; this.articles = []; void this.reload(); }); seg.appendChild(recent);
 
     const refreshBtn = document.createElement('button');
     refreshBtn.className = 'article-pane__action article-pane__refresh';
@@ -276,12 +291,14 @@ export class ArticlePane {
     this.scrollEl.className = 'article-pane__scroll';
     this.scrollEl.addEventListener('scroll', this.handleScroll);
 
-    if (this.articles.length === 0 && !this.loading) {
+    if (this.loadError) { const error = document.createElement('p'); error.setAttribute('role','alert'); error.textContent = this.loadError; this.scrollEl.appendChild(error); }
+    if (this.articles.length === 0 && !this.loading && this.loaded && !this.loadError) {
       const empty = document.createElement('div');
       empty.className = 'article-pane__empty';
       // Distinguish "you've read everything" from "this feed has nothing" —
       // otherwise the default unread filter makes a read-up list look broken.
-      empty.textContent = this.unreadOnly ? t('no_unread') : t('no_articles');
+      const offline=readerDataState(articlePageKey({subscriptionId:this.feedId??undefined,categoryId:this.categoryId??undefined,unread:this.unreadOnly||undefined,limit:PAGE_SIZE,offset:0}))==='offline';
+      empty.textContent = offline ? '本地缓存中没有符合条件的文章，请联网后重新加载。' : this.unreadOnly ? t('no_unread') : t('no_articles');
       this.scrollEl.appendChild(empty);
     }
 

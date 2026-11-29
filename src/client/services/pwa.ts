@@ -88,7 +88,12 @@ function promptUserForUpdate(): void {
   refreshBtn.className = 'pwa-update-banner__refresh';
   refreshBtn.textContent = t('refresh');
   refreshBtn.addEventListener('click', () => {
-    window.location.reload();
+    void navigator.serviceWorker.getRegistration('/').then(registration => {
+      if (registration?.waiting) {
+        navigator.serviceWorker.addEventListener('controllerchange', () => window.location.reload(), { once: true });
+        registration.waiting.postMessage({ type: 'SKIP_WAITING' });
+      } else window.location.reload();
+    });
   });
 
   const dismissBtn = document.createElement('button');
@@ -111,7 +116,5 @@ function promptUserForUpdate(): void {
  * refresh cached articles (online recovery within 30s per requirement 3.3).
  */
 function handleOnlineRecovery(): void {
-  if (!navigator.serviceWorker.controller) return;
-
-  navigator.serviceWorker.controller.postMessage({ type: 'ONLINE_RECOVERY' });
+  void navigator.serviceWorker.getRegistration('/').then(registration => registration?.update()).catch(() => undefined);
 }

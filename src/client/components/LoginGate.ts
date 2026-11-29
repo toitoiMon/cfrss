@@ -1,3 +1,4 @@
+import { openReaderSession, resetReaderSession } from '../services/reader-cache';
 /**
  * LoginGate — access-token login screen.
  *
@@ -20,20 +21,25 @@ export function getStoredToken(): string | null {
   }
 }
 
-export function storeToken(token: string): void {
+export async function storeToken(token: string): Promise<void> {
+  if (getStoredToken() !== token) await resetReaderSession();
+  setAuthToken(token);
   try {
     localStorage.setItem(STORAGE_KEY, token);
   } catch {
     // Storage unavailable (private mode etc.) — session-only auth
   }
+  await openReaderSession();
 }
 
-export function clearStoredToken(): void {
+export async function clearStoredToken(): Promise<void> {
+  setAuthToken('');
   try {
     localStorage.removeItem(STORAGE_KEY);
   } catch {
     // ignore
   }
+  await resetReaderSession();
 }
 
 /**
@@ -157,7 +163,7 @@ export class LoginGate {
 
     const ok = await verifyToken(token);
     if (ok) {
-      storeToken(token);
+      await storeToken(token);
       this.onSuccess(token);
     } else {
       this.showError(t('login_error'));

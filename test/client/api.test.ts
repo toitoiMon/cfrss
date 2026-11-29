@@ -249,30 +249,20 @@ describe('API Client', () => {
       expect(result).toEqual(article);
     });
 
-    it('refreshFeeds returns refresh result (single request for small lists)', async () => {
-      const refreshResult = { refreshed: 2, newArticles: 5, failures: [] };
-      mockFetch
-        .mockResolvedValueOnce(jsonResponse({ subscriptions: [{ id: 's1' }, { id: 's2' }] }))
-        .mockResolvedValueOnce(jsonResponse(refreshResult));
-
-      const result = await refreshFeeds();
-      expect(result).toEqual(refreshResult);
-      expect(mockFetch).toHaveBeenCalledTimes(2);
+    it('refreshFeeds uses one bounded request per subscription', async () => {
+      mockFetch.mockResolvedValueOnce(jsonResponse({ subscriptions: [{ id: 's1' }, { id: 's2' }] }))
+        .mockResolvedValueOnce(jsonResponse({ refreshed: 1, newArticles: 2, failures: [] }))
+        .mockResolvedValueOnce(jsonResponse({ refreshed: 1, newArticles: 3, failures: [] }));
+      expect(await refreshFeeds()).toEqual({ refreshed: 2, newArticles: 5, failures: [], warnings: [] });
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+      expect(JSON.parse(mockFetch.mock.calls[1][1].body).ids).toEqual(['s1']);
     });
-
-    it('refreshFeeds chunks large subscription lists', async () => {
+    it('refreshFeeds serializes large lists with no automatic write retries', async () => {
       const ids = Array.from({ length: 20 }, (_, i) => `s${i}`);
-      mockFetch
-        .mockResolvedValueOnce(jsonResponse({ subscriptions: ids.map((id) => ({ id })) }))
-        .mockResolvedValueOnce(jsonResponse({ refreshed: 8, newArticles: 4, failures: [] }))
-        .mockResolvedValueOnce(jsonResponse({ refreshed: 8, newArticles: 3, failures: [], warnings: [{ subscriptionId: 's8', message: 'Content budget reached' }] }))
-        .mockResolvedValueOnce(jsonResponse({ refreshed: 4, newArticles: 2, failures: [] }));
-
-      const result = await refreshFeeds();
-
-      expect(result).toEqual({ refreshed: 20, newArticles: 9, failures: [], warnings: [{ subscriptionId: 's8', message: 'Content budget reached' }] });
-      // 1 GET subscriptions + 3 POST chunks (8 + 8 + 4)
-      expect(mockFetch).toHaveBeenCalledTimes(4);
+      mockFetch.mockResolvedValueOnce(jsonResponse({ subscriptions: ids.map(id => ({ id })) }));
+      for (let i = 0; i < 20; i++) mockFetch.mockResolvedValueOnce(jsonResponse({ refreshed: 1, newArticles: i === 0 ? 9 : 0, failures: [], warnings: i === 8 ? [{ subscriptionId: 's8', message: 'Content budget reached' }] : [] }));
+      expect(await refreshFeeds()).toEqual({ refreshed: 20, newArticles: 9, failures: [], warnings: [{ subscriptionId: 's8', message: 'Content budget reached' }] });
+      expect(mockFetch).toHaveBeenCalledTimes(21);
     });
   });
 

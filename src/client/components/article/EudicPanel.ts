@@ -1,3 +1,6 @@
+import { translateReadingSegments } from '../../services/api';
+import { readingTranslationProvider } from '../../services/paragraph-translation';
+import { onReaderReset } from '../../services/reader-cache';
 import { ApiError, getEudicCategories, getEudicWord, getEudicWords, addEudicWord } from '../../services/api.js';
 import { t } from '../../services/i18n.js';
 import type { EudicWord } from '../../../types/eudic.js';
@@ -18,9 +21,19 @@ export function readingSelection(body: HTMLElement): ReadingSelection {
   };
 }
 
+const meanings = new Map<string, { time: number; texts: string[] }>();
+onReaderReset(() => meanings.clear());
 const CATEGORY_STORAGE_KEY = 'cfrss.eudic_category.fr';
 
 export class EudicPanel {
+  private more = document.createElement('details');
+  private previewWord = document.createElement('strong');
+  private previewContext = document.createElement('blockquote');
+  private previewCategory = document.createElement('p');
+  private meaning = document.createElement('p');
+  private articleId = '';
+  private fullEntry = document.createElement('a');
+  private meaningGeneration = 0;
   private element = document.createElement('section');
   private word = document.createElement('input');
   private context = document.createElement('textarea');
@@ -38,14 +51,23 @@ export class EudicPanel {
   private page = 0;
   private canNext = false;
 
-  constructor(container: HTMLElement, selected: ReadingSelection, options: { showHeading?: boolean } = {}) {
-    this.element.className = 'eudic-panel';
+  constructor(container: HTMLElement, selected: ReadingSelection, options: { showHeading?: boolean; articleId?: string } = {}) {
+    this.element.className = 'eudic-panel eudic-panel--compact';
+    this.articleId = options.articleId || '';
+    this.more.className = 'eudic-panel__more';
+    const moreTitle = document.createElement('summary'); moreTitle.textContent = '更多选项：编辑单词、原句与生词本'; this.more.appendChild(moreTitle);
+    this.previewWord.textContent = selected.word || '请选择单词，或在更多选项中输入。';
+    this.previewContext.textContent = selected.contextLine;
+    this.previewCategory.textContent = '生词本：尚未选择';
+    this.meaning.className = 'eudic-panel__meaning';
+    this.meaning.textContent = '中文机器译义（非完整词典释义）：等待主动查询';
+    this.element.appendChild(this.previewWord); this.element.appendChild(this.meaning); this.element.appendChild(this.previewContext); this.element.appendChild(this.previewCategory);
     const heading = document.createElement('h2');
     heading.textContent = t('eudic_title');
     if (options.showHeading !== false) this.element.appendChild(heading);
     const help = document.createElement('p');
     help.textContent = t('eudic_help');
-    this.element.appendChild(help);
+    this.more.appendChild(help);
     this.word.maxLength = 200;
     this.word.value = selected.word;
     this.context.maxLength = 4000;
@@ -57,7 +79,7 @@ export class EudicPanel {
     this.field(t('eudic_category'), this.category);
     const actions = document.createElement('div');
     actions.className = 'eudic-panel__actions';
-    const button = (key: string, action: () => Promise<void>, target = actions): HTMLButtonElement => {
+    const button = (key: string, action: () => Promise<void>, target: HTMLElement = actions): HTMLButtonElement => {
       const el = document.createElement('button');
       el.type = 'button';
       el.className = 'action-btn';
@@ -67,21 +89,7 @@ export class EudicPanel {
       this.buttons.push(el);
       return el;
     };
-    button('eudic_load_categories', async () => {
-      const categories = await getEudicCategories();
-      if (this.destroyed) return;
-      const remembered = this.rememberedCategory();
-      const previous = this.category.value || remembered;
-      this.category.innerHTML = '';
-      this.category.appendChild(this.option('', t('eudic_choose_category')));
-      for (const category of categories) this.category.appendChild(this.option(category.id, category.name));
-      this.category.value = categories.some((c) => c.id === previous) ? previous : '';
-      if (remembered && !categories.some(c => c.id === remembered)) {
-        try { localStorage.removeItem(CATEGORY_STORAGE_KEY); } catch { /* Optional local preference. */ }
-      }
-      this.page = 0; this.canNext = false; this.results.innerHTML = ''; this.browseResults.innerHTML = '';
-      this.status.textContent = categories.length ? t('eudic_categories_loaded') : t('eudic_no_categories');
-    });
+    button('eudic_load_categories', () => this.loadCategories(true), this.more);
     button('eudic_find_word', async () => {
       const word = this.requireWord();
       const found = await getEudicWord(word);
@@ -89,7 +97,7 @@ export class EudicPanel {
       this.uncertain = false;
       this.showWords(found ? [found] : []);
       this.status.textContent = found ? t('eudic_existing') : t('eudic_not_found');
-    });
+    }, this.more);
     this.addButton = button('eudic_add_word', async () => {
       const word = this.requireWord();
       if (!this.category.value || !this.context.value.trim()) throw new Error(t('eudic_fill_fields'));
@@ -113,19 +121,86 @@ export class EudicPanel {
     this.nextButton.disabled = true;
     this.category.addEventListener('change', () => { this.page = 0; this.canNext = false; this.nextButton.disabled = true; this.results.innerHTML = ''; this.browseResults.innerHTML = ''; });
     this.element.appendChild(actions);
+    this.status.textContent='收藏状态未知，请选择单词后查询。';
     this.status.setAttribute('role', 'status');
     this.element.appendChild(this.status);
     this.results.className = 'eudic-panel__results';
-    this.element.appendChild(this.results);
-    this.element.appendChild(advanced);
+    this.results.hidden = true; // Saved notes are preserved, not a dictionary definition.
+    this.more.appendChild(this.results);
+    advanced.hidden = true; this.more.appendChild(advanced); // Retained, hidden for rollback.
+    const queryBoth=document.createElement('button'); queryBoth.type='button'; queryBoth.textContent='查询中文译义与收藏状态'; queryBoth.addEventListener('click',()=>void this.onOpen()); this.more.appendChild(queryBoth);
+    this.element.appendChild(this.more);
     container.appendChild(this.element);
+    this.word.addEventListener('input', () => { this.meaningGeneration++; this.meaning.textContent='机器译义待重新查询。'; this.previewWord.textContent=this.word.value; this.updateEntryLink(); this.status.textContent='收藏状态未知，请手动查询。'; });
+    this.context.addEventListener('input', () => { this.meaningGeneration++; this.previewContext.textContent=this.context.value; this.updateEntryLink(); });
+    this.category.addEventListener('change', () => this.updateCategoryPreview());
+    const fullEntry=this.fullEntry; fullEntry.textContent='在法语助手查看完整词条 ↗'; fullEntry.href=`eudic-fr://dict/${encodeURIComponent(this.word.value)}?context=${encodeURIComponent(this.context.value)}`;
+    fullEntry.addEventListener('click', () => { fullEntry.href=`eudic-fr://dict/${encodeURIComponent(this.word.value)}?context=${encodeURIComponent(this.context.value)}`; }); this.more.appendChild(fullEntry);
     // No fetch, polling or writes to storage on construction.
+  }
+
+  private updateEntryLink():void { this.fullEntry.href=`eudic-fr://dict/${encodeURIComponent(this.word.value)}?context=${encodeURIComponent(this.context.value)}`; }
+  private updateCategoryPreview(): void {
+    const chosen=Array.from(this.category.querySelectorAll('option')).find(option=>option.value===this.category.value);
+    this.previewCategory.textContent=`生词本：${this.category.value ? chosen?.textContent || this.category.value : '尚未选择（更多选项中选择）'}`;
+  }
+  private async loadCategories(force=false): Promise<void> {
+      const categories = await getEudicCategories(force);
+      if (this.destroyed) return;
+      const remembered = this.rememberedCategory();
+      const previous = this.category.value || remembered;
+      this.category.innerHTML = '';
+      this.category.appendChild(this.option('', t('eudic_choose_category')));
+      for (const category of categories) this.category.appendChild(this.option(category.id, category.name));
+      this.category.value = categories.some((c) => c.id === previous) ? previous : '';
+      if (remembered && !categories.some(c => c.id === remembered)) {
+        try { localStorage.removeItem(CATEGORY_STORAGE_KEY); } catch { /* Optional local preference. */ }
+      }
+      this.page = 0; this.canNext = false; this.results.innerHTML = ''; this.browseResults.innerHTML = '';
+      this.status.textContent = categories.length ? t('eudic_categories_loaded') : t('eudic_no_categories');
+    this.updateCategoryPreview();
+  }
+  /** A user opening a selected word authorizes one fresh saved-state lookup.
+   * Meaning is independent; study-list categories follow the lookup because
+   * the existing Eudic backend deliberately serializes account operations.
+   */
+  async onOpen(): Promise<void> {
+    if(this.busy || this.uncertain || !this.word.value.trim())return;
+    const word=this.word.value.trim(), context=this.context.value.trim();
+    const generation=++this.meaningGeneration;
+    const meaning=(async()=>{
+      if(readingTranslationProvider()!=='azure' || !this.articleId) {
+        this.meaning.textContent='中文机器译义（非词典）：请先在设置中验证并启用 Azure；收藏查询独立可用。';return;
+      }
+      const texts=context && context.length<=800 ? [word,context] : [word];
+      const key=JSON.stringify(texts), cached=meanings.get(key);
+      this.meaning.textContent='正在查询中文机器译义（非完整词典释义）…';
+      try {
+        const output=cached && Date.now()-cached.time<86400000 ? cached.texts
+          : (await translateReadingSegments({articleId:this.articleId,provider:'azure',scope:'meaning',texts,sourceLanguage:'fr'})).texts;
+        if(this.destroyed || generation!==this.meaningGeneration)return;
+        meanings.set(key,{time:Date.now(),texts:output});while(meanings.size>100)meanings.delete(meanings.keys().next().value!);
+        this.meaning.textContent=`中文机器译义（非完整词典释义）：${output[0]}${output[1] ? '\n原句译文：'+output[1] : ''}`;
+      }catch{if(!this.destroyed && generation===this.meaningGeneration)this.meaning.textContent='机器译义查询失败；收藏状态请查看下方独立结果。';}
+    })();
+    const saved=this.run(async()=>{
+      this.status.textContent='收藏状态查询中…';
+      const found=await getEudicWord(word);if(this.destroyed)return;
+      this.showWords(found?[found]:[]); this.status.textContent=found?'收藏状态：已收藏。':'收藏状态：未收藏。';
+      if(Date.now()>=this.blockedUntil) {
+        // This call is served from the 30-minute local category cache when valid.
+        try { await this.loadCategories(); } catch { this.previewCategory.textContent='生词本加载失败，可在更多选项中手动重试。'; }
+        this.status.textContent=found?'收藏状态：已收藏。':'收藏状态：未收藏。';
+      }
+    });
+    await Promise.allSettled([meaning,saved]);
   }
 
   applyReadingSelection(selected: ReadingSelection): boolean {
     if (this.destroyed || this.busy || this.uncertain || !selected.word) return false;
     this.word.value = selected.word; this.context.value = selected.contextLine;
-    this.results.innerHTML = ''; this.status.textContent = '';
+    this.results.innerHTML = ''; this.status.textContent = '收藏状态未知。';
+    this.updateEntryLink(); this.previewWord.textContent=selected.word; this.previewContext.textContent=selected.contextLine; this.meaning.textContent='中文机器译义：等待查询';
     return true;
   }
   private rememberedCategory(): string {
@@ -148,7 +223,7 @@ export class EudicPanel {
     text.textContent = label;
     el.appendChild(text);
     el.appendChild(control);
-    this.element.appendChild(el);
+    this.more.appendChild(el);
   }
   private requireWord(): string {
     if (!this.word.value.trim()) throw new Error(t('eudic_fill_fields'));
@@ -193,7 +268,7 @@ export class EudicPanel {
         this.uncertain ||= error.code === 'EUDIC_WRITE_UNCERTAIN' || error.code === 'NETWORK_ERROR';
         const key = `eudic_error_${error.code}`;
         const message = t(key);
-        this.status.textContent = (message === key ? t('eudic_error_default') : message) + (seconds ? ` ${seconds} s` : '');
+        this.status.textContent = '收藏状态未知。' + (message === key ? t('eudic_error_default') : message) + (seconds ? ` ${seconds} s` : '');
       } else this.status.textContent = error instanceof Error ? error.message : t('eudic_error_default');
     } finally {
       this.busy = false;

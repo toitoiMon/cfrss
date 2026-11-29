@@ -2,10 +2,10 @@ import { beforeEach, afterEach, it, expect, vi } from 'vitest';
 import { TestElement, installTestDom, settleDom } from '../helpers/dom';
 vi.mock('../../../src/client/services/api', async original => ({
   ...await original<typeof import('../../../src/client/services/api')>(),
-  getEudicCategories: vi.fn(), getEudicWord: vi.fn(), getEudicWords: vi.fn(), addEudicWord: vi.fn(),
+  getEudicCategories: vi.fn(), getEudicWord: vi.fn(), getEudicWords: vi.fn(), addEudicWord: vi.fn(), translateReadingSegments: vi.fn(),
 }));
 import { EudicSheet } from '../../../src/client/components/article/EudicSheet';
-import { ApiError, getEudicCategories, getEudicWord, getEudicWords, addEudicWord } from '../../../src/client/services/api';
+import { ApiError, getEudicCategories, getEudicWord, getEudicWords, addEudicWord, translateReadingSegments } from '../../../src/client/services/api';
 let body: TestElement, article: TestElement, paragraph: TestElement, sheet: EudicSheet;
 const find = (predicate: (el: TestElement) => boolean) => body.find(predicate)!;
 const button = (text: string) => find(el => el.tagName === 'BUTTON' && el.textContent === text);
@@ -19,7 +19,8 @@ function open() { button('French study list').fire('pointerdown'); button('Frenc
 function close() { button('Close French assistant').fire('click'); }
 function status() { return find(el => el.attrs.role === 'status').textContent; }
 beforeEach(() => {
-  installTestDom(); vi.clearAllMocks();
+  installTestDom(); vi.resetAllMocks();
+  vi.mocked(getEudicWord).mockResolvedValue(null); vi.mocked(getEudicCategories).mockResolvedValue([]);
   const storage = new Map<string,string>();
   vi.stubGlobal('localStorage',{getItem:(key:string)=>storage.get(key)??null,setItem:(key:string,value:string)=>storage.set(key,value),removeItem:(key:string)=>storage.delete(key)});
   body = document.body as unknown as TestElement;
@@ -63,28 +64,28 @@ it('restores the last successful category only AFTER an explicit load, and forge
   expect(find(el=>el.tagName==='SELECT').value).toBe('');expect(localStorage.getItem('cfrss.eudic_category.fr')).toBeNull();
 });
 it('remembers a successful save category and keeps success feedback visible until closed',async()=>{
-  select();open();vi.mocked(getEudicCategories).mockResolvedValue([{id:'123',name:'Lecture',language:'fr'}]);
+  select();open();await settleDom();vi.mocked(getEudicCategories).mockResolvedValue([{id:'123',name:'Lecture',language:'fr'}]);
   button('Load study lists').fire('click');await settleDom();find(el=>el.tagName==='SELECT').value='123';
   vi.mocked(addEudicWord).mockResolvedValue({status:'added',word:null});button('Save word and sentence').fire('click');await settleDom();
   expect(addEudicWord).toHaveBeenCalledExactlyOnceWith({word:'éclair',categoryId:'123',contextLine:'Un éclair dans le ciel.'});
   expect(localStorage.getItem('cfrss.eudic_category.fr')).toBe('123');expect(status()).toContain('saved');close();
 });
 it('does not remember a duplicate as a successful move into the selected category',async()=>{
-  select();open();find(el=>el.tagName==='SELECT').value='123';
+  select();open();await settleDom();find(el=>el.tagName==='SELECT').value='123';
   vi.mocked(addEudicWord).mockResolvedValue({status:'duplicate',word:null});button('Save word and sentence').fire('click');await settleDom();
   expect(localStorage.getItem('cfrss.eudic_category.fr')).toBeNull();expect(status()).toContain('unchanged');
 });
 it('does not reset uncertain writes or rate limits when hidden/reopened; never resubmits on open',async()=>{
-  select();open();find(el=>el.tagName==='SELECT').value='123';
+  select();open();await settleDom();find(el=>el.tagName==='SELECT').value='123';
   vi.mocked(addEudicWord).mockRejectedValue(new ApiError(502,{code:'EUDIC_WRITE_UNCERTAIN',message:'Uncertain',retryable:false}));
   button('Save word and sentence').fire('click');await settleDom();close();open();
   expect(button('Save word and sentence').disabled).toBe(true);expect(addEudicWord).toHaveBeenCalledOnce();
   vi.mocked(getEudicWord).mockRejectedValue(new ApiError(429,{code:'EUDIC_RATE_LIMITED',message:'Wait',retryable:false,details:{retryAfter:120}}));
   button('Find saved word').fire('click');await settleDom();close();open();button('Find saved word').fire('click');await settleDom();
-  expect(getEudicWord).toHaveBeenCalledOnce();
+  expect(getEudicWord).toHaveBeenCalledTimes(2);
 });
 it('allows closing while a write is pending and preserves its result without making a second write',async()=>{
-  select();open();find(el=>el.tagName==='SELECT').value='123';let resolve!:(value:{status:'added';word:null})=>void;
+  select();open();await settleDom();find(el=>el.tagName==='SELECT').value='123';let resolve!:(value:{status:'added';word:null})=>void;
   vi.mocked(addEudicWord).mockReturnValue(new Promise(r=>resolve=r));button('Save word and sentence').fire('click');close();open();
   expect(button('Save word and sentence').disabled).toBe(true);resolve({status:'added',word:null});await settleDom();
   expect(status()).toContain('saved');expect(addEudicWord).toHaveBeenCalledOnce();
@@ -94,12 +95,12 @@ it('cleans modal/inert state and listeners on article navigation, without late r
   expect(article.parentElement!.inert).toBe(false);expect(body.find(el=>el.className==='eudic-reading-tools')).toBeUndefined();
   fireDoc('selectionchange');fireDoc('keydown',{key:'Escape'});sheet.open();expect(body.children).toHaveLength(1);
 });
-it('applies a new article selection on reopening without clearing edits when selection is unchanged',()=>{
-  select();open();close();select('été','En été à Paris.');open();
+it('applies a new article selection on reopening without clearing edits when selection is unchanged',async()=>{
+  select();open();await settleDom();close();select('été','En été à Paris.');open();
   expect(find(el=>el.tagName==='INPUT').value).toBe('été');expect(find(el=>el.tagName==='TEXTAREA').value).toBe('En été à Paris.');
 });
 it('does not break a successful manual save when local preference storage is unavailable',async()=>{
-  select();open();find(el=>el.tagName==='SELECT').value='123';
+  select();open();await settleDom();find(el=>el.tagName==='SELECT').value='123';
   vi.stubGlobal('localStorage',{getItem(){throw new Error('unavailable');},setItem(){throw new Error('unavailable');},removeItem(){throw new Error('unavailable');}});
   vi.mocked(addEudicWord).mockResolvedValue({status:'added',word:null});button('Save word and sentence').fire('click');await settleDom();expect(status()).toContain('saved');
 });
@@ -115,4 +116,13 @@ it('uses the shared VisualViewport binding for keyboard shrink/restore and clean
   close();viewport.height=800;viewport.offsetTop=0;viewport.fire('resize');await settleDom();
   expect(root.style.getPropertyValue('--mobile-viewport-height')).toBe('800px');expect(article.parentElement!.scrollTop).toBe(732);
   sheet.destroy();expect(viewport.listeners.resize).toHaveLength(0);
+});
+it('runs meaning and saved-word lookup independently, reports unknown on failure, and never auto-saves',async()=>{
+  sheet.destroy();sheet=new EudicSheet(article as unknown as HTMLElement,'a');localStorage.setItem('cfrss.translation_provider','azure');
+  let finish!:(value:null)=>void;vi.mocked(getEudicWord).mockImplementation(()=>new Promise(r=>finish=r));
+  vi.mocked(translateReadingSegments).mockResolvedValue({texts:['闪电','天空中的一道闪电。'],complete:true,cached:false,scope:'meaning'});
+  select();open();await settleDom();expect(translateReadingSegments).toHaveBeenCalledOnce();expect(getEudicWord).toHaveBeenCalledOnce();
+  expect(find(el=>el.className==='eudic-panel__meaning').textContent).toContain('闪电');expect(status()).toContain('查询中');expect(addEudicWord).not.toHaveBeenCalled();
+  finish(null);await settleDom();close();vi.mocked(getEudicWord).mockRejectedValue(new ApiError(0,{code:'NETWORK_ERROR',message:'Offline',retryable:false}));open();await settleDom();
+  expect(status()).toContain('未知');expect(translateReadingSegments).toHaveBeenCalledOnce();expect(getEudicWord).toHaveBeenCalledTimes(2);
 });

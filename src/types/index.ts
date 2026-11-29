@@ -5,6 +5,11 @@ export interface Env {
   AUTH_TOKEN: string;
   /** Worker Secret only. Full upstream Authorization value, including NIS. */
   EUDIC_AUTHORIZATION?: string;
+  /** Optional machine-translation Secrets. Never returned to the browser. */
+  AZURE_TRANSLATOR_KEY?: string;
+  AZURE_TRANSLATOR_REGION?: string;
+  MT_CF_ACCOUNT_ID?: string;
+  MT_CF_API_TOKEN?: string;
   /** Cron 批次上限：每次定时任务最多刷新的订阅数（字符串数字，可选，默认 10） */
   CRON_MAX_FEEDS?: string;
   /**

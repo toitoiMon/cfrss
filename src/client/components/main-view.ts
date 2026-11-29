@@ -161,7 +161,7 @@ export class MainView {
   }
 
   private loadReader(articleId: string): void {
-    if (!this.readerContainer) return;
+    if (!this.readerContainer || this.reader?.getArticleId() === articleId) return;
     this.placeholderRendered = false;
     this.readerContainer.querySelector('.main-view__reader-empty')?.remove();
     this.reader?.destroy();
@@ -179,10 +179,7 @@ export class MainView {
     });
     void this.reader.init();
 
-    // Marking read changes unread counts — refresh the tree shortly after
-    setTimeout(() => {
-      this.pane?.markRead(articleId);
-      void this.tree?.reload();
-    }, 1500);
+    // Keep the current queue stable; explicit refresh updates counts.
+
   }
 }

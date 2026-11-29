@@ -1,3 +1,6 @@
+import { isClearlyChinese } from '../../services/paragraph-translation';
+import { recordOpenedArticle, cachedReaderValue, saveReaderValue, currentReaderEpoch } from '../../services/reader-cache';
+import { readerDataState } from '../../services/api';
 /**
  * ArticleView — full article reading view.
  * Fetches a single article from GET /api/articles/:id and renders its content.
@@ -92,6 +95,8 @@ export class ArticleView {
       if (this.destroyed) return;
       this.renderArticle();
       this.setupSwipeNavigation();
+      void recordOpenedArticle(this.articleId);
+      if (readerDataState(this.articleId) !== 'network') this.showBoundaryMessage('正在阅读本地缓存。收藏、同步已读及生词写入需要联网。');
 
       // Keep the toolbar button in sync with the global session (it keeps
       // playing across articles, so the active state can change under us).
@@ -144,11 +149,16 @@ export class ArticleView {
    * Mark an article as read via the API.
    */
   private async markAsRead(articleId: string): Promise<void> {
-    await fetch(`/api/articles/${encodeURIComponent(articleId)}/read`, {
+    if (navigator.onLine === false || (await cachedReaderValue<{isRead:boolean}>('metadata',articleId))?.value.isRead === true) return;
+    const generation = currentReaderEpoch();
+    const response = await fetch(`/api/articles/${encodeURIComponent(articleId)}/read`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ isRead: true }),
     });
+    if (!response.ok) throw new Error('READ_SYNC_FAILED');
+    const cached = await cachedReaderValue<Record<string, unknown>>('metadata', articleId);
+    if (cached) await saveReaderValue('metadata', articleId, { ...cached.value, isRead: true }, generation);
   }
 
   /**
@@ -189,7 +199,7 @@ export class ArticleView {
       <button class="action-btn action-translate" type="button" aria-label="${t('translate')}">
         <span class="action-btn__icon" aria-hidden="true">🌐</span>${t('translate')}
       </button>
-      <button class="action-btn action-read-aloud" type="button"
+      <button hidden class="action-btn action-read-aloud" type="button"
               aria-label="${t('read_aloud')}" title="${t('read_aloud')}">
         <span class="action-btn__icon" aria-hidden="true">${iconVolume(14)}</span>${t('read_aloud')}
       </button>
@@ -237,10 +247,12 @@ export class ArticleView {
     view.appendChild(boundaryMsg);
 
     this.container.appendChild(view);
-    this.eudicSheet = new EudicSheet(view);
+    this.eudicSheet = new EudicSheet(view, this.articleId);
 
     // Wire action button events
     this.bindActionButtons(actions);
+    const translateButton = actions.querySelector<HTMLElement>('.action-translate');
+    if (translateButton && isClearlyChinese(body)) translateButton.hidden = true;
 
     // If this article is the one being read aloud, put the highlight back:
     // the player has no tick while paused, so it cannot notice by itself.
@@ -429,11 +441,13 @@ export class ArticleView {
     this.llmHost.appendChild(slot);
 
     // Hide the original body while the translation is open (replace mode)
-    this.bodyEl.style.display = 'none';
+    // The source stays readable while translation runs or fails.
 
     this.translation = new ArticleTranslation({
       container: slot,
       articleId: this.articleId,
+      sourceBody: this.bodyEl,
+      scope: this.article.htmlContent && this.article.htmlContent.trim() !== this.article.summary?.trim() ? 'full' : 'summary',
       originalContent: this.article.htmlContent || this.article.summary || '',
       onShowOriginal: () => this.closeTranslation(),
     });

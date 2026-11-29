@@ -201,134 +201,47 @@ describe('MobileArticleList', () => {
     installDom();
   });
 
-  it('renders the title bar, pill tab and circular action group', async () => {
+  it('renders clear text filters and only two named top actions', async () => {
     const { MobileArticleList } = await import('../../../src/client/components/mobile/MobileArticleList');
-    const host = new StubEl('div');
-    const list = new MobileArticleList({ container: host as unknown as HTMLElement });
-    await list.init();
-
+    const list = new MobileArticleList({ container: new StubEl('div') as unknown as HTMLElement }); await list.init();
     const el = list.getElement() as unknown as StubEl;
-
-    expect(el.find((e) => e.className.includes('mobile-articles__titlebar'))).not.toBeNull();
-    expect(el.find((e) => e.className.includes('mobile-articles__tab'))).not.toBeNull();
-    // Circular icon buttons: 2 in the title bar (theme / mark-all-read)
-    // plus 3 in the action group (refresh / unread-only / all)
-    const iconBtns = el.findAll((e) => e.className.includes('mobile-articles__icon-btn'));
-    expect(iconBtns.length).toBe(5);
-    const group = el.find((e) => e.className.includes('mobile-articles__btn-group'))!;
-    expect(group.findAll((e) => e.className.includes('mobile-articles__icon-btn')).length).toBe(3);
-
-    // Every control is a real inline SVG with an explicit size and an
-    // accessible name — no bare text glyphs.
-    for (const btn of iconBtns) {
-      expect(btn.innerHTML).toContain('<svg');
-      expect(btn.innerHTML).toContain('width="18"');
-      expect(btn.innerHTML).toContain('stroke="currentColor"');
-      expect(btn.getAttribute('aria-label')).toBeTruthy();
-    }
-
+    expect(el.findAll(e => e.className.includes('mobile-articles__icon-btn')).length).toBe(2);
+    expect(el.findAll(e => ['未读','全部','最近阅读'].includes(e.textContent)).length).toBe(3);
     list.destroy();
   });
-
-  it('labels each control with the action it actually performs', async () => {
+  it('labels RSS refresh and layout distinctly, without duplicate article navigation', async () => {
     const { MobileArticleList } = await import('../../../src/client/components/mobile/MobileArticleList');
-    const host = new StubEl('div');
-    const list = new MobileArticleList({ container: host as unknown as HTMLElement });
-    await list.init();
-
+    const list = new MobileArticleList({ container: new StubEl('div') as unknown as HTMLElement }); await list.init();
     const el = list.getElement() as unknown as StubEl;
-    const group = el.find((e) => e.className.includes('mobile-articles__btn-group'))!;
-    const labels = group
-      .findAll((e) => e.className.includes('mobile-articles__icon-btn'))
-      .map((b) => b.getAttribute('aria-label'));
-
-    // The two filter buttons used to both be wired to one toggle while
-    // carrying "favorites" / "all" labels that matched neither.
-    expect(labels).toEqual(['Refresh', 'Unread only', 'All']);
-
-    list.destroy();
+    expect(el.find(e => e.attrs['aria-label'] === '抓取订阅源更新')).not.toBeNull();
+    expect(el.find(e => e.className === 'mobile-articles__tab')).toBeNull(); list.destroy();
   });
-
-  it('defaults to unread-only and can be switched back to all', async () => {
+  it('defaults to unread-only and switches the actual query with text filters', async () => {
     const { MobileArticleList } = await import('../../../src/client/components/mobile/MobileArticleList');
-    const host = new StubEl('div');
-    const list = new MobileArticleList({ container: host as unknown as HTMLElement });
-    await list.init();
-
+    const list = new MobileArticleList({ container: new StubEl('div') as unknown as HTMLElement }); await list.init();
     const el = list.getElement() as unknown as StubEl;
-    const [unreadBtn, allBtn] = el
-      .find((e) => e.className.includes('mobile-articles__btn-group'))!
-      .findAll((e) => e.className.includes('mobile-articles__icon-btn'))
-      .slice(1);
-
-    // Unread-only is the default — an RSS reader is a queue of unread items.
-    expect(unreadBtn!.getAttribute('aria-pressed')).toBe('true');
-    expect(allBtn!.getAttribute('aria-pressed')).toBe('false');
-    // The very first request already carries the filter, not just later ones.
-    expect(fetchCalls.some((c) => c.url === '/api/articles?unread=true&limit=20&offset=0')).toBe(true);
-
-    allBtn!.dispatch('click');
-    await Promise.resolve();
-
-    expect(unreadBtn!.getAttribute('aria-pressed')).toBe('false');
-    expect(allBtn!.getAttribute('aria-pressed')).toBe('true');
-    expect(fetchCalls.some((c) => c.url === '/api/articles?limit=20&offset=0')).toBe(true);
-
-    unreadBtn!.dispatch('click');
-    await Promise.resolve();
-
-    expect(unreadBtn!.getAttribute('aria-pressed')).toBe('true');
-    expect(allBtn!.getAttribute('aria-pressed')).toBe('false');
-
-    list.destroy();
+    expect(el.find(e => e.textContent === '未读')?.attrs['aria-pressed']).toBe('true');
+    el.find(e => e.textContent === '全部')!.dispatch('click'); await settle();
+    expect(el.find(e => e.textContent === '全部')?.attrs['aria-pressed']).toBe('true');
+    expect(fetchCalls.some(c => c.url === '/api/articles?limit=20&offset=0')).toBe(true);
+    el.find(e => e.textContent === '未读')!.dispatch('click'); await settle();
+    expect(el.find(e => e.textContent === '未读')?.attrs['aria-pressed']).toBe('true'); list.destroy();
   });
-
-  it('explains an empty unread list differently from an empty feed', async () => {
+  it('distinguishes a successful empty unread list from an empty full list', async () => {
     emptyArticles = true;
     const { MobileArticleList } = await import('../../../src/client/components/mobile/MobileArticleList');
-    const host = new StubEl('div');
-    const list = new MobileArticleList({ container: host as unknown as HTMLElement });
-    await list.init();
-
+    const list = new MobileArticleList({ container: new StubEl('div') as unknown as HTMLElement }); await list.init();
     const el = list.getElement() as unknown as StubEl;
-
-    // Read-up list: "no unread articles", not the generic "no articles yet".
-    expect(el.find((e) => e.className.includes('mobile-articles__empty'))?.textContent)
-      .toBe('No unread articles');
-
-    const [, allBtn] = el
-      .find((e) => e.className.includes('mobile-articles__btn-group'))!
-      .findAll((e) => e.className.includes('mobile-articles__icon-btn'))
-      .slice(1);
-    allBtn!.dispatch('click');
-    await settle();
-
-    // Genuinely empty feed: the generic message.
-    expect(el.find((e) => e.className.includes('mobile-articles__empty'))?.textContent)
-      .toBe('No articles yet');
-
-    list.destroy();
+    expect(el.find(e => e.className === 'mobile-articles__empty')?.textContent).toBe('No unread articles');
+    el.find(e => e.textContent === '全部')!.dispatch('click'); await settle();
+    expect(el.find(e => e.className === 'mobile-articles__empty')?.textContent).toBe('No articles yet'); list.destroy();
   });
-
-  it('swaps the theme icon to preview the next theme', async () => {
+  it('keeps theme and mark-all-read out of the primary mobile toolbar', async () => {
     const { MobileArticleList } = await import('../../../src/client/components/mobile/MobileArticleList');
-    const host = new StubEl('div');
-    const list = new MobileArticleList({ container: host as unknown as HTMLElement });
-    await list.init();
-
+    const list = new MobileArticleList({ container: new StubEl('div') as unknown as HTMLElement }); await list.init();
     const el = list.getElement() as unknown as StubEl;
-    const themeBtn = el.find((e) => e.getAttribute('aria-label') === 'Theme')!;
-
-    // Stub document starts on `light`, so the button offers the moon.
-    expect(themeBtn.innerHTML).toContain('<path d="M12 3a6 6');
-    themeBtn.dispatch('click');
-    await Promise.resolve();
-
-    // ...and after switching to `dark` it offers the sun.
-    expect(themeBtn.innerHTML).toContain('<circle cx="12" cy="12" r="4"/>');
-    expect(fetchCalls.some((c) => c.url === '/api/config/theme' && c.method === 'PUT')).toBe(true);
-
-    list.destroy();
+    expect(el.find(e => e.attrs['aria-label'] === 'Theme')).toBeNull();
+    expect(el.find(e => e.attrs['aria-label'] === 'Mark all read')).toBeNull(); list.destroy();
   });
 
   it('renders one card per article with source meta, title and excerpt', async () => {
@@ -487,4 +400,25 @@ describe('MobileArticleList', () => {
     list.destroy(); vi.unstubAllGlobals();
   });
 
+});
+
+it('restores the same filtered page and scroll position on return without another article request',async()=>{
+ vi.resetModules();fetchCalls=[];emptyArticles=false;installDom();
+ const {MobileArticleList}=await import('../../../src/client/components/mobile/MobileArticleList');
+ const first=new MobileArticleList({container:new StubEl('div') as unknown as HTMLElement,feedId:'s1'});await first.init();
+ const firstEl=first.getElement() as unknown as StubEl;
+ const scroller=firstEl.find(el=>el.className==='mobile-articles__scroll') as unknown as HTMLElement;scroller.scrollTop=321;
+ const ids=first.getArticleIds(), before=fetchCalls.filter(c=>c.url.startsWith('/api/articles?')).length;first.destroy();
+ const second=new MobileArticleList({container:new StubEl('div') as unknown as HTMLElement,feedId:'s1'});await second.init();
+ expect(second.getArticleIds()).toEqual(ids);expect(fetchCalls.filter(c=>c.url.startsWith('/api/articles?')).length).toBe(before);
+ expect(((second.getElement() as unknown as StubEl).find(el=>el.className==='mobile-articles__scroll') as unknown as HTMLElement).scrollTop).toBe(321);second.destroy();
+});
+it('retains loaded cards and explains refresh failure rather than showing an empty unread list',async()=>{
+ vi.resetModules();fetchCalls=[];emptyArticles=false;installDom();
+ const {MobileArticleList}=await import('../../../src/client/components/mobile/MobileArticleList');const list=new MobileArticleList({container:new StubEl('div') as unknown as HTMLElement});await list.init();
+ const root=list.getElement() as unknown as StubEl, refresh=root.find(el=>el.attrs['aria-label']==='抓取订阅源更新')!;
+ expect((refresh as unknown as HTMLButtonElement).disabled).toBe(false);
+ const failing=vi.fn().mockRejectedValue(new TypeError('Offline'));Object.assign(globalThis,{fetch:failing});refresh.dispatch('click');refresh.dispatch('click');await settle();
+ expect(list.getArticleIds()).toEqual(['a1','a2']);expect(root.find(el=>el.className==='mobile-articles__empty')).toBeNull();
+ expect(root.findAll(el=>el.attrs.role==='status').some(el=>el.textContent.includes('已有列表已保留'))).toBe(true);expect(failing).toHaveBeenCalledTimes(2);list.destroy();
 });

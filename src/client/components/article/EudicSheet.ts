@@ -39,7 +39,7 @@ export class EudicSheet {
     }
   };
 
-  constructor(private article: HTMLElement) {
+  constructor(private article: HTMLElement, private articleId = '') {
     this.root.className = 'eudic-reading-tools';
     this.entry.type = this.closeButton.type = 'button';
     this.entry.className = 'action-btn eudic-sheet-entry';
@@ -82,7 +82,7 @@ export class EudicSheet {
       this.scroll.push({ element, top: element.scrollTop, left: element.scrollLeft });
     }
     if (!this.panel) {
-      this.panel = new EudicPanel(this.dialog, this.selected, { showHeading: false });
+      this.panel = new EudicPanel(this.dialog, this.selected, { showHeading: false, articleId: this.articleId });
       this.applied = { ...this.selected };
     } else if (this.selected.word && (this.selected.word !== this.applied.word || this.selected.contextLine !== this.applied.contextLine)
       && this.panel.applyReadingSelection(this.selected)) this.applied = { ...this.selected };
@@ -94,6 +94,7 @@ export class EudicSheet {
     this.entry.setAttribute('aria-expanded', 'true');
     // Do not summon a software keyboard just by opening the sheet.
     this.closeButton.focus({ preventScroll: true });
+    void this.panel.onOpen();
   }
 
   close(): void {
