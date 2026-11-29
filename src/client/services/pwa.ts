@@ -37,7 +37,7 @@ export function initPWA(): void {
  */
 async function registerServiceWorker(): Promise<void> {
   try {
-    const registration = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    const registration = await navigator.serviceWorker.register('/sw.js', { scope: '/', updateViaCache: 'none' });
 
     // Listen for new versions
     registration.addEventListener('updatefound', () => {

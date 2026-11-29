@@ -2,7 +2,7 @@ import { EudicPanel, readingSelection, type ReadingSelection } from './EudicPane
 import { bindMobileViewport } from '../../services/mobile-viewport';
 import { t } from '../../services/i18n';
 
-/** Article-local sheet: no account calls on open, and no article DOM replacement.
+/** Article-local sheet: explicit selected-word queries, no article DOM replacement.
  * Keeping one panel alive preserves in-flight/uncertain-write/cooldown state.
  */
 export class EudicSheet {
@@ -55,8 +55,10 @@ export class EudicSheet {
     const header = document.createElement('header');
     header.className = 'eudic-sheet__header';
     const title = document.createElement('h2'); title.textContent = t('eudic_title');
-    this.closeButton.className = 'action-btn';
-    this.closeButton.textContent = t('eudic_close');
+    this.closeButton.className = 'action-btn eudic-sheet__close';
+    this.closeButton.textContent = '×';
+    this.closeButton.setAttribute('aria-label', t('eudic_close'));
+    this.closeButton.title = t('eudic_close');
     this.closeButton.addEventListener('click', () => this.close());
     header.appendChild(title); header.appendChild(this.closeButton);
     this.dialog.appendChild(header); this.overlay.appendChild(this.dialog);

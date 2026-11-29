@@ -213,7 +213,7 @@ describe('MobileArticleList', () => {
     const { MobileArticleList } = await import('../../../src/client/components/mobile/MobileArticleList');
     const list = new MobileArticleList({ container: new StubEl('div') as unknown as HTMLElement }); await list.init();
     const el = list.getElement() as unknown as StubEl;
-    expect(el.find(e => e.attrs['aria-label'] === '抓取订阅源更新')).not.toBeNull();
+    expect(el.find(e => e.attrs['aria-label'] === '同步最新文章列表')).not.toBeNull();
     expect(el.find(e => e.className === 'mobile-articles__tab')).toBeNull(); list.destroy();
   });
   it('defaults to unread-only and switches the actual query with text filters', async () => {
@@ -416,9 +416,21 @@ it('restores the same filtered page and scroll position on return without anothe
 it('retains loaded cards and explains refresh failure rather than showing an empty unread list',async()=>{
  vi.resetModules();fetchCalls=[];emptyArticles=false;installDom();
  const {MobileArticleList}=await import('../../../src/client/components/mobile/MobileArticleList');const list=new MobileArticleList({container:new StubEl('div') as unknown as HTMLElement});await list.init();
- const root=list.getElement() as unknown as StubEl, refresh=root.find(el=>el.attrs['aria-label']==='抓取订阅源更新')!;
+ const root=list.getElement() as unknown as StubEl, refresh=root.find(el=>el.attrs['aria-label']==='同步最新文章列表')!;
  expect((refresh as unknown as HTMLButtonElement).disabled).toBe(false);
  const failing=vi.fn().mockRejectedValue(new TypeError('Offline'));Object.assign(globalThis,{fetch:failing});refresh.dispatch('click');refresh.dispatch('click');await settle();
  expect(list.getArticleIds()).toEqual(['a1','a2']);expect(root.find(el=>el.className==='mobile-articles__empty')).toBeNull();
- expect(root.findAll(el=>el.attrs.role==='status').some(el=>el.textContent.includes('已有列表已保留'))).toBe(true);expect(failing).toHaveBeenCalledTimes(2);list.destroy();
+ expect(root.findAll(el=>el.attrs.role==='status').some(el=>el.textContent.includes('已有内容已保留'))).toBe(true);expect(failing).toHaveBeenCalledTimes(2);list.destroy();
+});
+
+it('syncs the current server list from the top button without an RSS POST, and puts RSS in secondary actions',async()=>{
+ vi.resetModules();fetchCalls=[];emptyArticles=false;installDom();
+ const {MobileArticleList}=await import('../../../src/client/components/mobile/MobileArticleList');
+ const list=new MobileArticleList({container:new StubEl('div') as unknown as HTMLElement});await list.init();
+ const root=list.getElement() as unknown as StubEl;fetchCalls=[];
+ root.find(el=>el.attrs['aria-label']==='同步最新文章列表')!.dispatch('click');await settle();
+ expect(fetchCalls.some(call=>call.url.startsWith('/api/articles?'))).toBe(true);
+ expect(fetchCalls.some(call=>call.method==='POST')).toBe(false);
+ const grab=root.find(el=>el.textContent==='抓取全部 RSS 订阅源')!;expect(grab.parent?.tagName).toBe('DETAILS');
+ expect(root.find(el=>el.attrs.role==='status')?.textContent).toContain('没有新文章');list.destroy();
 });

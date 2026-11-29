@@ -1,6 +1,6 @@
 import { beforeEach, afterEach, it, expect, vi } from 'vitest';
 import { openReaderSession, resetReaderSession, saveReaderValue, cachedReaderValue, currentReaderEpoch } from '../../../src/client/services/reader-cache';
-import { getArticles, getArticleDetail, getSubscriptions, readerDataState, articlePageKey, refreshFeeds, refreshFeedback, setAuthToken } from '../../../src/client/services/api';
+import { getArticles, getArticleDetail, getSubscriptions, readerDataState, readerLastError, articlePageKey, refreshFeeds, refreshFeedback, setAuthToken } from '../../../src/client/services/api';
 const article = { id: 'a', subscriptionId: 's', title: 'Cached article', author: '', summary: 'Summary', sourceUrl: 'https://example.test/a', publishedAt: '2026-01-01', fetchedAt: '2026-01-02', contentUrl: '', isRead: false };
 const response = (data: unknown, status = 200) => Response.json(data, { status });
 beforeEach(async () => { const storage = new Map(); vi.stubGlobal('localStorage', { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v), removeItem: (k: string) => storage.delete(k) }); await resetReaderSession(); await openReaderSession(); setAuthToken('offline-test-reader'); });
@@ -21,6 +21,7 @@ it('retains cached lists on HTTP503 and does not replace them with a successful 
     network.mockResolvedValue(response({ code: 'SERVICE_UNAVAILABLE', message: 'Unavailable', retryable: true }, 503));
     expect((await getArticles(undefined, true)).articles).toHaveLength(1);
     expect(readerDataState(articlePageKey())).toBe('offline');
+    expect(readerLastError(articlePageKey())).toMatchObject({status:503,code:'SERVICE_UNAVAILABLE'});
 });
 it('opens an already cached body offline and persists no unexpected credential-shaped server fields', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response({ article: { ...article, htmlContent: '<p>Visible text</p>', apiKey: 'offline-test-not-persisted', authorization: 'synthetic' } })));
@@ -80,7 +81,7 @@ it('coalesces RSS refresh clicks, processes one subscription per request and nev
     expect(refreshFeedback(result)).toContain('没有新文章');
     expect(network).toHaveBeenCalledTimes(2);
     network.mockResolvedValueOnce(response({ subscriptions: [{ id: 's' }] })).mockRejectedValueOnce(new TypeError('Offline'));
-    await expect(refreshFeeds()).rejects.toThrow();
+    expect((await refreshFeeds()).failures).toHaveLength(1);
     expect(network).toHaveBeenCalledTimes(4);
 });
 it('refresh failure while listing subscriptions does not issue an unlimited RSS write', async () => {
@@ -94,4 +95,13 @@ it('stores only the feed origin and never reuses a cached placeholder URL for an
  const fresh=await getSubscriptions(true,false);expect(fresh[0].url).toContain('/feed?token=');
  const stored=await cachedReaderValue<{url:string}[]>('catalog','subscriptions');expect(stored?.value[0].url).toBe('https://example.test');expect(JSON.stringify(stored)).not.toContain('offline-test-key');
  network.mockRejectedValue(new TypeError('Offline'));await expect(getSubscriptions(true,false)).rejects.toThrow();expect((await getSubscriptions())[0].title).toBe('Private feed');
+});
+
+it('continues serial RSS work after a failed request and reports partial success without retries',async()=>{
+ const network=vi.fn().mockResolvedValueOnce(response({subscriptions:[{id:'one',title:'One'},{id:'two',title:'Two'}]}))
+  .mockResolvedValueOnce(response({code:'UNKNOWN_ERROR',message:'synthetic resource error',retryable:false},503))
+  .mockResolvedValueOnce(response({refreshed:1,newArticles:2,failures:[]}));vi.stubGlobal('fetch',network);
+ const result=await refreshFeeds();expect(result).toMatchObject({refreshed:1,newArticles:2,failures:[{subscriptionId:'one',reason:'http_503'}]});
+ expect(network).toHaveBeenCalledTimes(3);expect(refreshFeedback(result)).toContain('新增 2 篇');
+ expect(JSON.parse(network.mock.calls[2][1].body).ids).toEqual(['two']);
 });

@@ -6,7 +6,7 @@ import { readerValues, recentArticleIds } from '../services/reader-cache';
  * Supports infinite scroll, unread-only toggle and per-feed filtering.
  */
 
-import { readerDataState, articlePageKey, getSubscriptions, getArticles, refreshFeeds, refreshFeedback } from '../services/api.js';
+import { readerDataState, readerLastError, articlePageKey, getSubscriptions, getArticles, refreshFeeds, refreshFeedback } from '../services/api.js';
 import { t, onLanguageChange } from '../services/i18n.js';
 import type { Article } from '../../types/index.js';
 
@@ -183,13 +183,16 @@ export class ArticlePane {
     }
   };
 
-  private async handleRefresh(): Promise<void> {
-    if (this.refreshing) return;
+  private async handleRefresh(fetchRss = false): Promise<void> {
+    if (this.refreshing || this.loading) return;
     this.refreshing = true;
     this.setHeaderRefreshing(true);
     try {
-      this.refreshMessage = refreshFeedback(await refreshFeeds());
+      const rss = fetchRss ? refreshFeedback(await refreshFeeds()) : '';
       await this.reload(true);
+      const failure=readerLastError(articlePageKey({subscriptionId:this.feedId??undefined,categoryId:this.categoryId??undefined,unread:this.unreadOnly||undefined,limit:PAGE_SIZE,offset:0}));
+      this.refreshMessage = this.loadError || (readerDataState(articlePageKey({subscriptionId:this.feedId??undefined,categoryId:this.categoryId??undefined,unread:this.unreadOnly||undefined,limit:PAGE_SIZE,offset:0}))==='offline' ? `${failure?.status ? 'HTTP '+failure.status : failure?.code==='REQUEST_TIMEOUT' ? '请求超时' : '网络异常'}，未能确认服务器同步，已有本地列表已保留。` : '文章列表已同步。');
+      if(rss)this.refreshMessage=rss+' '+this.refreshMessage;
     } catch (error) {
       this.refreshMessage = error instanceof Error ? error.message : t('refresh_failed');
     }
@@ -271,11 +274,15 @@ export class ArticlePane {
     const refreshBtn = document.createElement('button');
     refreshBtn.className = 'article-pane__action article-pane__refresh';
     refreshBtn.textContent = '⟳';
-    refreshBtn.title = t('refresh');
+    refreshBtn.title = '同步最新文章列表';
     refreshBtn.addEventListener('click', () => void this.handleRefresh());
 
     actions.appendChild(seg);
+    refreshBtn.setAttribute('aria-label','同步最新文章列表');
     actions.appendChild(refreshBtn);
+    const more=document.createElement('details'), summary=document.createElement('summary'), grab=document.createElement('button');
+    summary.textContent='更多操作';grab.type='button';grab.textContent='抓取全部 RSS 订阅源';grab.disabled=this.refreshing||this.loading;
+    grab.addEventListener('click',()=>void this.handleRefresh(true));more.appendChild(summary);more.appendChild(grab);actions.appendChild(more);
     header.appendChild(this.headerTitleEl);
     header.appendChild(actions);
     this.element.appendChild(header);

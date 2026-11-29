@@ -1,5 +1,5 @@
 import { readerPersistenceState, onReaderReset, readerValues, recentArticleIds } from '../../services/reader-cache';
-import { articlePageKey, readerDataState } from '../../services/api';
+import { articlePageKey, readerDataState, readerLastError } from '../../services/api';
 /**
  * MobileArticleList — Folo-style article list for the mobile single-pane layout.
  *
@@ -236,15 +236,21 @@ export class MobileArticleList {
     }
   };
 
-  private async handleRefresh(): Promise<void> {
+  private async handleRefresh(fetchRss = false): Promise<void> {
     if (this.refreshing || this.loading) return;
-    this.refreshing = true; this.refreshMessage = '正在逐个更新订阅源…'; this.render();
+    this.refreshing = true; this.refreshMessage = fetchRss ? '正在逐个抓取 RSS，已有文章仍可阅读…' : '正在同步服务器文章列表…'; this.render();
+    const before = new Set(this.articles.map(a=>a.id));
     try {
-      this.refreshMessage = refreshFeedback(await refreshFeeds((done,total) => {
-        if (this.refreshStatusEl) this.refreshStatusEl.textContent = `正在更新订阅源 ${done}/${total}`;
-      }));
+      const rss = fetchRss ? refreshFeedback(await refreshFeeds((done,total) => {
+        if (this.refreshStatusEl) this.refreshStatusEl.textContent = `正在抓取订阅源 ${done}/${total}，已有文章仍可阅读`;
+      })) : '';
       await this.loadMore(true, true);
-    } catch { this.refreshMessage = '订阅更新失败，已有列表已保留。请联网后重试。'; }
+      const state=readerDataState(articlePageKey({subscriptionId:this.feedId??undefined,categoryId:this.categoryId??undefined,unread:this.unreadOnly||undefined,limit:PAGE_SIZE,offset:0}));
+      const failure=readerLastError(articlePageKey({subscriptionId:this.feedId??undefined,categoryId:this.categoryId??undefined,unread:this.unreadOnly||undefined,limit:PAGE_SIZE,offset:0}));
+      const failureMessage=failure?.status ? `HTTP ${failure.status}` : failure?.code==='REQUEST_TIMEOUT' ? '请求超时' : '网络异常';
+      this.refreshMessage = this.error || (!this.recent && state === 'offline' ? `${failureMessage}，未能确认服务器同步，已有本地列表已保留。` : this.articles.some(a=>!before.has(a.id)) ? '已同步最新文章列表。' : '列表已同步，当前列表没有新文章。');
+      if(rss)this.refreshMessage=rss+' '+this.refreshMessage;
+    } catch(error) { this.refreshMessage = error instanceof ApiError && error.status ? `订阅更新返回 HTTP ${error.status}，已有列表已保留。` : '订阅更新未完成，已有列表已保留。请联网后手动重试。'; }
     finally { this.refreshing = false; if (!this.destroyed) this.render(); }
   }
 
@@ -268,7 +274,7 @@ export class MobileArticleList {
     const titleActions = document.createElement('div');
     titleActions.className = 'mobile-articles__title-actions';
 
-    const refresh = this.iconButton(iconRefresh(), '抓取订阅源更新', () => void this.handleRefresh());
+    const refresh = this.iconButton(iconRefresh(), '同步最新文章列表', () => void this.handleRefresh());
     this.refreshButton = refresh;
     refresh.disabled = this.refreshing || this.loading; titleActions.appendChild(refresh);
     const layoutButton = this.iconButton(iconList(), t('layout_toggle'), () => {
@@ -322,7 +328,7 @@ export class MobileArticleList {
     filterLabel.appendChild(select);
     this.element.appendChild(filterLabel);
     const more=document.createElement('details');const summary=document.createElement('summary');summary.textContent='更多操作';more.appendChild(summary);
-    const reload=document.createElement('button');reload.type='button';reload.textContent='重新加载文章列表（不抓取订阅）';reload.addEventListener('click',()=>void this.loadMore(true,true));more.appendChild(reload);
+    const grab=document.createElement('button');grab.type='button';grab.textContent='抓取全部 RSS 订阅源';grab.disabled=this.refreshing||this.loading;grab.addEventListener('click',()=>void this.handleRefresh(true));more.appendChild(grab);
     const read=document.createElement('button');read.type='button';read.textContent='将当前已加载文章标记已读';read.addEventListener('click',()=>void this.markAllRead());more.appendChild(read);this.element.appendChild(more);
     if (this.metadataError) {
       const message = document.createElement('p');

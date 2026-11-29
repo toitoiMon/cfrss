@@ -332,8 +332,8 @@ async function apiRequest<T>(
       // All retries exhausted
       if (err instanceof Error && err.name !== 'ApiError') {
         throw new ApiError(0, {
-          code: 'NETWORK_ERROR',
-          message: err.message || t('network_request_failed'),
+          code: err.name === 'AbortError' ? 'REQUEST_TIMEOUT' : 'NETWORK_ERROR',
+          message: err.name === 'AbortError' ? '请求超时，服务器是否完成尚未确认，请勿立即重复提交。' : err.message || t('network_request_failed'),
           retryable: true,
         });
       }
@@ -349,7 +349,9 @@ async function apiRequest<T>(
 // Reader cache is deliberately restricted to public-shaped reading records.
 const pendingReads = new Map<string, Promise<unknown>>();
 const readStates = new Map<string, 'network' | 'cached' | 'offline'>();
-onReaderReset(() => { pendingReads.clear(); readStates.clear(); });
+const readErrors = new Map<string, {status:number; code:string}>();
+export function readerLastError(key:string):{status:number;code:string}|undefined { return readErrors.get(key); }
+onReaderReset(() => { pendingReads.clear(); readStates.clear(); readErrors.clear(); });
 export function readerDataState(key: string): 'network' | 'cached' | 'offline' | undefined { return readStates.get(key); }
 async function readerRead<T>(kind: 'catalog' | 'pages' | 'bodies', id: string, load: () => Promise<T>, force = false, allowFallback = true): Promise<T> {
   const key = `${kind}:${id}`, generation = currentReaderEpoch();
@@ -369,8 +371,8 @@ async function readerRead<T>(kind: 'catalog' | 'pages' | 'bodies', id: string, l
         : kind === 'catalog' && id === 'subscriptions' ? (value as Subscription[]).map(s=>({ ...s, url: readingFeedOrigin(s.url) })) : value;
       await saveReaderValue(kind, id, diskValue, generation);
       if (generation !== currentReaderEpoch()) throw new ApiError(0, { code:'SESSION_CHANGED', message:'登录会话已改变。', retryable:false });
-      readStates.set(id, 'network'); return value;
-    }).catch(error => { if(generation===currentReaderEpoch())readStates.set(id, cached ? 'offline' : 'network'); throw error; })
+      readErrors.delete(id); readStates.set(id, 'network'); return value;
+    }).catch(error => { if(generation===currentReaderEpoch()){readStates.set(id, cached ? 'offline' : 'network');readErrors.set(id,{status:error instanceof ApiError?error.status:0,code:error instanceof ApiError?error.code:'NETWORK_ERROR'});} throw error; })
       .finally(() => { if (pendingReads.get(key) === job) pendingReads.delete(key); });
     pendingReads.set(key, job); return job;
   };
@@ -640,17 +642,29 @@ export async function removeBookmark(articleId: string): Promise<void> {
 async function performRefreshFeeds(onProgress?: (done: number, total: number) => void): Promise<RefreshResult> {
   const CHUNK_SIZE = 1;
 
-  const ids = (await getSubscriptions(true, false)).map(s => s.id);
+  const subscriptions = await getSubscriptions(true, false);
+  const ids = subscriptions.map(s => s.id);
+  const generation = currentReaderEpoch();
 
   const merged: RefreshResult = { refreshed: 0, newArticles: 0, failures: [], warnings: [] };
   let done = 0;
   for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
     const chunk = ids.slice(i, i + CHUNK_SIZE);
-    const result = await apiRequest<RefreshResult>('POST', '/api/articles/refresh', { ids: chunk }, { retries: 0 });
-    merged.refreshed += result.refreshed;
-    merged.newArticles += result.newArticles;
-    merged.failures.push(...result.failures);
-    merged.warnings!.push(...(result.warnings ?? []));
+    if (generation !== currentReaderEpoch()) throw new ApiError(0, { code: 'SESSION_CHANGED', message: '登录会话已改变。', retryable: false });
+    try {
+      // Upstream feed timeout is 15s and an identified retry may take another15s.
+      // Keep this explicit operation bounded, with no automatic write retries.
+      const result = await apiRequest<RefreshResult>('POST', '/api/articles/refresh', { ids: chunk }, { retries: 0, timeoutMs: 60000 });
+      merged.refreshed += result.refreshed;
+      merged.newArticles += result.newArticles;
+      merged.failures.push(...result.failures);
+      merged.warnings!.push(...(result.warnings ?? []));
+    } catch (error) {
+      if (generation !== currentReaderEpoch() || error instanceof ApiError && (error.status === 401 || error.status === 403 || error.code === 'SESSION_CHANGED') || typeof navigator !== 'undefined' && navigator.onLine === false) throw error;
+      const reason = error instanceof ApiError ? (error.status ? `http_${error.status}` : error.code.toLowerCase()) : 'network_error';
+      merged.failures.push({ subscriptionId: chunk[0], subscriptionTitle: subscriptions.find(s=>s.id===chunk[0])?.title,
+        reason, error: error instanceof ApiError && error.status ? `HTTP ${error.status}` : '请求未确认完成，可能是网络或超时；未自动重试。' });
+    }
     done += chunk.length;
     onProgress?.(done, ids.length);
   }
@@ -668,7 +682,7 @@ export function refreshFeeds(onProgress?: (done: number, total: number) => void)
 export function refreshFeedback(result: RefreshResult): string {
   const parts: string[] = [];
   if (result.failures.length) {
-    parts.push(t('refresh_failed') + ': ' + result.failures.map((f) =>
+    parts.push(`已更新 ${result.refreshed} 个订阅源，新增 ${result.newArticles} 篇；${result.failures.length} 个未确认成功：` + result.failures.map((f) =>
       `${f.subscriptionTitle || f.subscriptionId} (${f.reason || 'error'}: ${f.error})`).join('; '));
   }
   if (result.warnings?.length) parts.push(t('refresh_limited'));

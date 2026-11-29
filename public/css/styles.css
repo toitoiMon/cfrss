@@ -3908,3 +3908,23 @@ select.tts-config-panel__select:disabled {
 .eudic-panel__more input, .eudic-panel__more textarea, .eudic-panel__more select { max-width:100%; font-size:16px; }
 @supports not (height:100dvh) { .eudic-sheet__dialog { max-height:calc(var(--mobile-viewport-height, 100vh) * .45); } }
 .eudic-sheet__header { position:sticky; top:0; z-index:1; background:var(--color-surface); }
+
+/* Emergency reading fixes: fixed sheet header/footer, one inner scroll area. */
+.eudic-sheet__dialog { overflow: hidden; height: min(45dvh, calc(var(--mobile-viewport-height, 100dvh) * .45)); }
+.eudic-sheet__header { position: static; padding: 2px 8px 2px 16px; }
+.eudic-sheet__header h2 { font-size: 16px; }
+.eudic-sheet__close { width:44px; min-width:44px; height:44px; padding:0; font-size:26px; line-height:1; }
+.eudic-sheet .eudic-panel { display:flex; flex:1; flex-direction:column; overflow:hidden; padding:0; }
+.eudic-panel__content { min-height:0; overflow-y:auto; overscroll-behavior:contain; padding:8px 16px; -webkit-overflow-scrolling:touch; }
+.eudic-panel__content > p { margin:4px 0; font-size:14px; line-height:1.45; overflow-wrap:anywhere; }
+.eudic-panel__content > strong { font-size:20px; }
+.eudic-panel__context summary { padding:6px 0; min-height:36px; cursor:pointer; font-size:14px; }
+.eudic-panel__context blockquote { margin:4px 0; padding-left:8px; border-left:2px solid currentColor; font-size:14px; overflow-wrap:anywhere; }
+.eudic-panel__footer { flex-shrink:0; padding:6px 16px 10px; border-top:1px solid var(--color-border); background:var(--color-surface); }
+.eudic-panel__footer [role="status"] { margin:0 0 6px; font-size:13px; line-height:1.35; }
+.eudic-panel__footer .eudic-panel__actions > button { width:100%; justify-content:center; }
+@supports not (height:100dvh) { .eudic-sheet__dialog { height:calc(var(--mobile-viewport-height, 100vh) * .45); } }
+
+.eudic-panel__category-row { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:4px; }
+.eudic-panel__category-row > p { min-width:0; margin:0; font-size:13px; overflow-wrap:anywhere; }
+.eudic-panel__category-row > button { flex-shrink:0; min-height:44px; padding:6px 10px; font-size:14px; }

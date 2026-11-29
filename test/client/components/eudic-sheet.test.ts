@@ -16,7 +16,7 @@ function select(word = 'éclair', context = 'Un éclair dans le ciel.') {
   fireDoc('selectionchange');
 }
 function open() { button('French study list').fire('pointerdown'); button('French study list').fire('click'); }
-function close() { button('Close French assistant').fire('click'); }
+function close() { button('×').fire('click'); }
 function status() { return find(el => el.attrs.role === 'status').textContent; }
 beforeEach(() => {
   installTestDom(); vi.resetAllMocks();
@@ -75,9 +75,9 @@ it('does not remember a duplicate as a successful move into the selected categor
   vi.mocked(addEudicWord).mockResolvedValue({status:'duplicate',word:null});button('Save word and sentence').fire('click');await settleDom();
   expect(localStorage.getItem('cfrss.eudic_category.fr')).toBeNull();expect(status()).toContain('unchanged');
 });
-it('does not reset uncertain writes or rate limits when hidden/reopened; never resubmits on open',async()=>{
+it.each(['EUDIC_WRITE_UNCERTAIN','NETWORK_ERROR','REQUEST_TIMEOUT'])('does not reset%s or rate limits when hidden/reopened; never resubmits on open',async(code)=>{
   select();open();await settleDom();find(el=>el.tagName==='SELECT').value='123';
-  vi.mocked(addEudicWord).mockRejectedValue(new ApiError(502,{code:'EUDIC_WRITE_UNCERTAIN',message:'Uncertain',retryable:false}));
+  vi.mocked(addEudicWord).mockRejectedValue(new ApiError(502,{code,message:'Uncertain',retryable:false}));
   button('Save word and sentence').fire('click');await settleDom();close();open();
   expect(button('Save word and sentence').disabled).toBe(true);expect(addEudicWord).toHaveBeenCalledOnce();
   vi.mocked(getEudicWord).mockRejectedValue(new ApiError(429,{code:'EUDIC_RATE_LIMITED',message:'Wait',retryable:false,details:{retryAfter:120}}));
@@ -125,4 +125,21 @@ it('runs meaning and saved-word lookup independently, reports unknown on failure
   expect(find(el=>el.className==='eudic-panel__meaning').textContent).toContain('闪电');expect(status()).toContain('查询中');expect(addEudicWord).not.toHaveBeenCalled();
   finish(null);await settleDom();close();vi.mocked(getEudicWord).mockRejectedValue(new ApiError(0,{code:'NETWORK_ERROR',message:'Offline',retryable:false}));open();await settleDom();
   expect(status()).toContain('未知');expect(translateReadingSegments).toHaveBeenCalledOnce();expect(getEudicWord).toHaveBeenCalledTimes(2);
+});
+
+it('captures a selected article title as context without inventing a sentence',async()=>{
+ const title=new TestElement('h1');title.textContent='Un été à Paris';article.appendChild(title);
+ Object.assign(window,{getSelection:()=>({rangeCount:1,anchorNode:title,focusNode:title,toString:()=> 'été'})});fireDoc('selectionchange');open();
+ expect(find(el=>el.tagName==='TEXTAREA').value).toBe('Un été à Paris');
+ expect(button('×').attrs['aria-label']).toBe('Close French assistant');
+});
+it('reopens with more options and long context collapsed, keeps save outside the scroll area and reuses loaded categories',async()=>{
+ vi.mocked(getEudicCategories).mockResolvedValue([{id:'123',name:'Lecture',language:'fr'}]);
+ select('été','Un été. '.repeat(50));open();await settleDom();
+ const more=find(el=>el.className==='eudic-panel__more'),context=find(el=>el.className==='eudic-panel__context');
+ expect(context.hidden).toBe(false);context.open=true;more.open=true;close();open();await settleDom();
+ expect(more.open).toBe(false);expect(context.open).toBe(false);
+ expect(getEudicCategories).toHaveBeenCalledOnce();expect(getEudicWord).toHaveBeenCalledTimes(2);
+ expect(button('Save word and sentence').parentElement?.parentElement?.className).toBe('eudic-panel__footer');
+ button('选择生词本').fire('click');await settleDom();expect(more.open).toBe(true);expect(status()).toBe('请选择目标生词本。');expect(getEudicCategories).toHaveBeenCalledOnce();
 });
